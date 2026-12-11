@@ -1,0 +1,20 @@
+{
+  "name": "web-motion",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "dev": "npm run dev --workspace=@web-motion/web",
+    "build": "npm run build --workspace=@web-motion/am-core && npm run build --workspace=@web-motion/am-render && npm run build --workspace=@web-motion/web",
+    "typecheck": "npm run typecheck --workspaces",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.2",
+    "vitest": "^3.0.8"
+  }
+}

@@ -1,0 +1,170 @@
+:root {
+  color-scheme: dark;
+  font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+  background: #0d1017;
+  color: #e6edf3;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+}
+
+.wm-shell {
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+}
+
+.wm-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 14px 20px;
+  border-bottom: 1px solid #1f2633;
+  background: #131823;
+}
+
+.wm-header h1 {
+  margin: 0;
+  font-size: 18px;
+}
+
+.wm-sub {
+  margin: 2px 0 0;
+  font-size: 12px;
+  color: #8b949e;
+}
+
+.wm-upload {
+  display: inline-flex;
+  align-items: center;
+  padding: 8px 14px;
+  border-radius: 8px;
+  background: #2f81f7;
+  color: #fff;
+  font-weight: 600;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.wm-upload input {
+  display: none;
+}
+
+.wm-error {
+  margin: 12px 20px 0;
+  padding: 10px 14px;
+  border-radius: 8px;
+  background: #3d1419;
+  color: #ff9492;
+  font-size: 13px;
+}
+
+.wm-main {
+  flex: 1;
+  display: grid;
+  grid-template-columns: 1fr 360px;
+  gap: 16px;
+  padding: 20px;
+}
+
+.wm-stage {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+}
+
+.wm-canvas-frame {
+  width: min(360px, 70vw);
+  aspect-ratio: 9 / 16;
+  border: 1px solid #2b3547;
+  border-radius: 10px;
+  overflow: hidden;
+  background: #000;
+}
+
+.wm-canvas-frame canvas {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.wm-meta {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  font-size: 13px;
+  color: #c9d1d9;
+}
+
+.wm-hint,
+.wm-empty {
+  color: #8b949e;
+  font-size: 13px;
+}
+
+.wm-panel {
+  border: 1px solid #1f2633;
+  border-radius: 10px;
+  background: #131823;
+  padding: 14px;
+  overflow: auto;
+  max-height: calc(100vh - 110px);
+}
+
+.wm-panel h2 {
+  margin: 0 0 12px;
+  font-size: 14px;
+}
+
+.wm-layer-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.wm-layer-item {
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: #1a2130;
+  border: 1px solid #263147;
+}
+
+.wm-layer-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.wm-badge {
+  font-size: 11px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: #2b3c5e;
+  color: #9ecbff;
+}
+
+.wm-layer-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wm-layer-sub {
+  margin-top: 4px;
+  display: flex;
+  gap: 10px;
+  font-size: 11px;
+  color: #8b949e;
+}
