@@ -88,7 +88,55 @@ Diekstrak oleh `re/scripts/extract-apkm.ps1` pada 2026-12-12 00:34:19 +07:00.
   - **Unknown/Limitasi**: Hanya inspeksi struktural statis (bukan verifikasi kriptografis otentisitas); 4 byte di luar field signing dikenal tidak diinterpretasikan.
 
 ## 3. REA Android Package Inspection (`inspect-android-package`)
-_Akan diisi pada Tahap B._
+
+Dijalankan melalui REA CLI (`rea inspect-android-package` dengan provider `jadx-headless-mcp` v0.7.1) terhadap `re/extracted/apkm/base.apk`; output disimpan lokal (gitignored) di `re/evidence/inspect-android-package.json`.
+
+- **Evidence ID**: `ev_ccb17d3ee75de34d8a022fa89053df31759f01e87522772d5d5e657ea89726bf`
+- **Observasi**:
+  - `package_name`: `com.alightcreative.motion`
+  - `version_name`: `5.0.273.1028427` (`version_code`: `1028427`)
+  - `min_sdk`: `24`, `target_sdk`: `36`
+  - `permissions`: `23` entri
+  - `class_count`: `38656` (inventaris metadata kelas sebelum codegen, termasuk kelas/member sintetik)
+  - `resource_count`: `3850`
+  - `manifest`: `complete` (diparsing dari `AndroidManifest.xml` root secara namespace-aware)
+- **Limitasi**: Observasi statis dari decompiler; APK tidak dieksekusi, tidak memverifikasi tanda tangan APK/split APK/pustaka native secara langsung lewat provider JADX.
+
+### REA Method-Level Evidence (Tahap C — Q1, Q2, Q5)
+
+Tujuh metode inti diinspeksi dengan `rea inspect-android-method` (`body_status: available`, `fell_back: false`, disimpan lokal di `re/evidence/q*.json`):
+
+| File Evidence (lokal, gitignored) | Kelas & Metode | Topik | Evidence ID |
+| :--- | :--- | :--- | :--- |
+| `q1_readScene.json` | `com.alightcreative.app.motion.scene.serializer.SceneSerializerKt.readScene` | Q1 | `ev_7989a3e9a76ff63107aa4844ea2f2eb1f24f388312c4c0c194908e80c0f79d70` |
+| `q1_unserializeBase.json` | `com.alightcreative.app.motion.scene.SceneElementKt.unserializeBaseSceneElement` | Q1 | `ev_302569a92808148b6d021d47deea9ad42843d8fa562c2691404eb422a0d2daca` |
+| `q2_easingFromStr.json` | `com.alightcreative.app.motion.easing.EasingUtilsKt.easingFromSerializedString` | Q2 | `ev_04214f36e8b040279f46de496503691b7402efb2768190390e0f6da917105725` |
+| `q2_valueAtTime.json` | `com.alightcreative.app.motion.scene.KeyableKt.valueAtTime` (overload 0 dari 2) | Q2 | `ev_bdfb4708dc34f716c0a899eb6b9be376cde8b0a008c571511bf06d5bd972210f` |
+| `q5_fragPreamble.json` | `F.gy.H8` | Q5 | `ev_2c262b9f5f0ac5f170b7dafa2257d5f61f0cbe09f3843ed0aeedb5b0aa19b25d` |
+| `q5_vertPreamble.json` | `F.gy.sP` | Q5 | `ev_b9ea0c522d2c6463d2cf742cbbb32ad3f23fd2a4cf046b21d880f661281e305b` |
+| `q5_registerScript.json` | `com.alightcreative.app.motion.scene.scripting.ScriptExecutorKt.registerAlightMotionScriptMethods` | Q5 | `ev_cdb5412dc4914fb15e8662c9350b228de9bb16946a827a07aca38a7efe99edd6` |
 
 ## 4. Dekompilasi JADX CLI & Katalog Efek
-_Akan diisi pada Tahap B._
+
+### Dekompilasi Penuh JADX CLI v1.5.7 (Observasi)
+- **Output lokal (gitignored)**: `re/decompiled/base/` (log: `re/evidence/jadx-decompile.log`).
+- **Hasil**: 29.743 kelas diproses dalam ~7m12s, exit code `3` (selesai dengan `314` error dekompilasi non-fatal).
+- **Keterbacaan paket inti**: Paket `com.alightcreative.app.motion.*` sebagian besar tidak di-obfuscate (642 file Java di bawah `com/alightcreative/`), sedangkan lapisan OpenGL/canvas internal (`F.*`, `p071k.*`, `Gb.*`) memakai nama kelas/metode ter-obfuscate. Sebanyak 12 file di bawah `com/alightcreative/` memiliki marker error JADX lokal (dirinci di `re/notes/12-unknowns.md`).
+
+### Inventaris Aset & Native `.so` (Observasi)
+- **Aset `base.apk` (`assets/`)**:
+  - `assets/effects/`: 702 file total (termasuk 328 XML + ikon/thumbnail).
+  - `assets/shapes/`: 20 definisi live-shape XML.
+  - `assets/shaders/`: 26 file shader engine internal.
+  - Level root `assets/`: 39 file, di antaranya **34 file** memakai header 4-byte `00 49 41 50` (`\x00IAP`, opaque — lihat `re/notes/12-unknowns.md`).
+- **Pustaka native `arm64-v8a` (`split_config.arm64_v8a.apk`)**: 16 file `.so`, termasuk `libjavet-v8-android.v.4.1.4.so` (45,47 MB), `libalight-giflib.so` (3,07 MB), `libpairipcore.so` (608 KB), `libalight-nanovg.so` (314 KB), dan `libnative-filters.so` (23,7 KB).
+
+### Katalog Efek & Verifikasi Sampel (`re/scripts/build-effect-catalog.mjs`) (Observasi)
+- **Output lokal (gitignored)**: `re/generated/effects-catalog.json` & `re/generated/effect-builtins.json`.
+- **Statistik parsing**:
+  - `3310` string resource dari `res/values/strings.xml` berhasil di-resolve.
+  - `328` file XML di `assets/effects/`: **315** definisi `<effect>` + **13** file preset (`<scene>`).
+  - **20** definisi live-shape (`assets/shapes/`), **26** shader engine (`assets/shaders/`).
+  - `parseErrors: 0`.
+- **Verifikasi terhadap sampel `samples/prstdap-1182.xml`**: **23 / 23** ID efek unik cocok (`missing: []`), mencakup kombinasi efek shader (20 efek, 3 di antaranya hybrid shader+script: `gaussianblur`, `motionblur3`, `motionblur4`), efek script-only auto-transform (`oscillate3`, `randomdisplace`, `shake2`, `swing2`), dan efek native (`com.alightcreative.effects.repeat.scatter`).
+- **Inferensi**: Seluruh efek yang dipakai oleh proyek sampel tersedia definisinya secara statis di dalam `assets/effects/` tanpa bergantung pada aset terenkripsi `\x00IAP`.
