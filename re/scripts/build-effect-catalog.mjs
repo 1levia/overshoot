@@ -94,14 +94,21 @@ function parseParams(paramsNodes) {
       label: resolveStr(attrs.label),
       rawLabel: attrs.label,
       default: attrs.default,
+      value: attrs.value,
       min: attrs.min,
       max: attrs.max,
       step: attrs.step,
       type: attrs.type,
       srcType: attrs.srcType,
+      src: attrs.src,
       downsample: attrs.downsample,
       style: attrs.style,
       enabled: attrs.enabled,
+      bias: attrs.bias,
+      multiplier: attrs.multiplier,
+      alpha: attrs.alpha,
+      invert: attrs.invert,
+      applyto: attrs.applyto,
     };
     const subNodes = Array.isArray(node[kind]) ? node[kind] : [];
     const choices = [];
@@ -240,6 +247,7 @@ for (const file of effectFiles) {
     const shaders = [];
     const scripts = [];
     const passes = [];
+    let iterParam = undefined;
 
     for (const child of children) {
       const tag = getTag(child);
@@ -262,15 +270,19 @@ for (const file of effectFiles) {
           precision: ca.precision,
           group: ca.group,
           id: ca.id,
+          fastMath: ca.fastMath === 'true' ? true : undefined,
           source,
         });
       } else if (tag === 'script') {
         const source = getTextContent(sub);
-        scanScript(source, file);
+        if (source) scanScript(source, file);
         scripts.push({
           lang: ca.lang ?? 'js',
+          external: ca.external,
           source,
         });
+      } else if (tag === 'iterations') {
+        iterParam = ca.param ?? 'iter';
       } else if (tag === 'passes') {
         for (const pNode of sub) {
           if (getTag(pNode) === 'pass') {
@@ -303,6 +315,7 @@ for (const file of effectFiles) {
       hasScript: scripts.length > 0,
       shaders,
       scripts,
+      iterParam,
       passes: passes.length > 0 ? passes : undefined,
     });
   } catch (err) {

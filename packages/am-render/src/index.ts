@@ -1,66 +1,65 @@
-export interface RgbaColor {
-  r: number;
-  g: number;
-  b: number;
-  a: number;
-}
-
-export interface AmRenderer {
-  readonly gl: WebGL2RenderingContext;
-  clear(bgcolor?: string): void;
-  resize(width: number, height: number): void;
-  dispose(): void;
-}
-
-/**
- * Parse Alight Motion hex color (#AARRGGBB or #RRGGBB) into normalized RGBA [0..1].
- */
-export function parseAmColor(hex: string | undefined): RgbaColor {
-  if (!hex) return { r: 0, g: 0, b: 0, a: 1 };
-  const clean = hex.trim().replace(/^#/, '');
-  if (clean.length === 8) {
-    const a = parseInt(clean.slice(0, 2), 16) / 255;
-    const r = parseInt(clean.slice(2, 4), 16) / 255;
-    const g = parseInt(clean.slice(4, 6), 16) / 255;
-    const b = parseInt(clean.slice(6, 8), 16) / 255;
-    return { r, g, b, a };
-  }
-  if (clean.length === 6) {
-    const r = parseInt(clean.slice(0, 2), 16) / 255;
-    const g = parseInt(clean.slice(2, 4), 16) / 255;
-    const b = parseInt(clean.slice(4, 6), 16) / 255;
-    return { r, g, b, a: 1 };
-  }
-  return { r: 0, g: 0, b: 0, a: 1 };
-}
-
-export function createRenderer(canvas: HTMLCanvasElement): AmRenderer {
-  const gl = canvas.getContext('webgl2', {
-    alpha: true,
-    antialias: true,
-    premultipliedAlpha: true,
-    preserveDrawingBuffer: true,
-  });
-
-  if (!gl) {
-    throw new Error('WebGL2 is not supported by this browser/canvas.');
-  }
-
-  return {
-    gl,
-    clear(bgcolor = '#ff000000') {
-      const { r, g, b, a } = parseAmColor(bgcolor);
-      gl.viewport(0, 0, canvas.width, canvas.height);
-      gl.clearColor(r * a, g * a, b * a, a);
-      gl.clear(gl.COLOR_BUFFER_BIT);
-    },
-    resize(width: number, height: number) {
-      canvas.width = Math.max(1, Math.floor(width));
-      canvas.height = Math.max(1, Math.floor(height));
-      gl.viewport(0, 0, canvas.width, canvas.height);
-    },
-    dispose() {
-      // Reserved for FBO/program cleanup in Phase 2+
-    },
-  };
-}
+export * from './types.js';
+export type { AmSceneRenderer as AmRenderer } from './types.js';
+export {
+  EffectCatalogRegistry,
+  NATIVE_BLEND_MODES,
+  SHADER_BLEND_MODE_MAP,
+  normalizeShapeId,
+} from './catalog.js';
+export { FboPool } from './gl/fboPool.js';
+export { QuadRenderer, computeCropQuad, type CropQuadGeometry } from './gl/quad.js';
+export {
+  transpileAmShaderToWebGL2,
+  compileAmEffectProgram,
+  getParamGlslType,
+  mapGlslUniformName,
+  AC_BUILTIN_UNIFORM_NAMES,
+  type CompiledEffectProgram,
+  type TranspiledAmShader,
+} from './gl/shaderCompiler.js';
+export {
+  EffectRunner,
+  edgeDecorationsToSyntheticEffects,
+  type EvaluatedEdgeDecoration,
+  type EdgeDecorationConversionOptions,
+} from './gl/effectRunner.js';
+export {
+  JsEffectSandbox,
+  amSimplexNoise,
+  amTriangle,
+  type JsEffectSandboxOptions,
+} from './script/jsSandbox.js';
+export {
+  ShapeRasterizer,
+  computeContoursBounds,
+  trimContoursByProgress,
+  buildBuiltinShapeContours,
+  drawContoursToContext,
+  drawStrokeWithEnds,
+  rasterizeDrawingLayer,
+  type ShapeRasterOptions,
+  type CenteredBorderOptions,
+  type DrawingTaperOptions,
+} from './raster/shapeRasterizer.js';
+export {
+  TextRasterizer,
+  parseAmFontUri,
+  loadGoogleFont,
+  wrapTextLines,
+  type TextRasterOptions,
+  type TextTransformParams,
+  type ParsedAmFontUri,
+} from './raster/textRasterizer.js';
+export {
+  MediaManager,
+  createSyntheticMediaCanvas,
+  type MediaTextureResult,
+  type AudioBufferSourceRecord,
+} from './raster/mediaManager.js';
+export { AmAudioEngine } from './audio/audioEngine.js';
+export {
+  WebGL2SceneRenderer,
+  createSceneRenderer,
+  createRenderer,
+} from './renderer.js';
+export { parseAmColor } from '@web-motion/am-core';

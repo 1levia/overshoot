@@ -1,0 +1,173 @@
+import type {
+  AmEvaluatedTransform,
+  AmMediaItem,
+  AmProject,
+  SolidColor,
+} from '@web-motion/am-core';
+
+export type RgbaColor = SolidColor;
+
+export interface EffectParamChoice {
+  value?: string;
+  label?: string;
+  enableTargets?: string;
+}
+
+export interface EffectParamDef {
+  kind: string;
+  id: string;
+  label?: string;
+  rawLabel?: string;
+  default?: string;
+  value?: string;
+  min?: string;
+  max?: string;
+  step?: string;
+  type?: string;
+  srcType?: string;
+  src?: string;
+  downsample?: string;
+  style?: string;
+  enabled?: string;
+  bias?: string;
+  multiplier?: string;
+  alpha?: string;
+  invert?: string;
+  applyto?: string;
+  choices?: EffectParamChoice[];
+}
+
+export interface EffectShaderDef {
+  type: 'fragment' | 'vertex' | string;
+  precision?: string;
+  group?: string;
+  id?: string;
+  fastMath?: boolean;
+  source: string;
+}
+
+export interface EffectScriptDef {
+  lang?: string;
+  external?: string;
+  source: string;
+}
+
+export interface EffectPassDef {
+  target?: string;
+  effect?: string;
+  src?: string;
+  blend?: string;
+  [key: string]: unknown;
+}
+
+export interface EffectCatalogEntry {
+  id: string;
+  file: string;
+  name?: string;
+  rawName?: string;
+  desc?: string;
+  category?: string;
+  tags: string[];
+  internal: boolean;
+  autoTransform: boolean;
+  thumb?: string;
+  extraAttrs: Record<string, string>;
+  params: EffectParamDef[];
+  hasShader: boolean;
+  hasScript: boolean;
+  shaders: EffectShaderDef[];
+  scripts: EffectScriptDef[];
+  iterParam?: string;
+  passes?: EffectPassDef[];
+}
+
+export interface ShapeCatalogEntry {
+  id: string;
+  file: string;
+  name?: string;
+  params: EffectParamDef[];
+  handles: Record<string, string>[];
+  scripts: EffectScriptDef[];
+}
+
+export interface EngineShaderEntry {
+  file: string;
+  source: string;
+}
+
+export interface EffectCatalog {
+  generatedAt?: string;
+  effects: EffectCatalogEntry[];
+  shapes: ShapeCatalogEntry[];
+  engineShaders?: EngineShaderEntry[];
+}
+
+export type MediaAssetStatus = 'linked' | 'missing' | 'synthetic';
+
+export interface MediaAssetEntry {
+  uri: string;
+  meta?: AmMediaItem;
+  status: MediaAssetStatus;
+  kind: 'image' | 'video' | 'audio' | 'unknown';
+  width: number;
+  height: number;
+  durationMs?: number;
+  fileName?: string;
+  objectUrl?: string;
+}
+
+export interface LayerRenderState {
+  id: string;
+  label?: string;
+  tag: string;
+  visible: boolean;
+  active: boolean;
+  z: number;
+  transform: AmEvaluatedTransform;
+  effectIds: string[];
+  blending?: string;
+}
+
+export interface RenderStats {
+  frame: number;
+  timeMs: number;
+  activeLayers: number;
+  drawCalls: number;
+  renderMs: number;
+  effectsExecuted: number;
+  missingEffects: string[];
+  warnings: string[];
+}
+
+export interface AmSceneRendererOptions {
+  catalog?: EffectCatalog;
+  checkerboard?: boolean;
+  maxTextureSize?: number;
+}
+
+export interface AmSceneRenderer {
+  readonly gl: WebGL2RenderingContext;
+  setCatalog(catalog: EffectCatalog): void;
+  setProject(project: AmProject | null): void;
+  renderFrame(timeMs: number): RenderStats;
+  renderFrameNumber(frame: number): RenderStats;
+  setLayerVisibilityOverride(layerId: string, hidden: boolean | null): void;
+  getLayerStates(timeMs: number): LayerRenderState[];
+  linkMediaFile(uri: string, file: File | Blob, fileName?: string): Promise<MediaAssetEntry>;
+  linkMediaElement(
+    uri: string,
+    el: HTMLImageElement | HTMLVideoElement | HTMLCanvasElement,
+    fileName?: string,
+  ): MediaAssetEntry;
+  generateSyntheticMedia(uri: string, label?: string): MediaAssetEntry;
+  getMediaAssets(): MediaAssetEntry[];
+  syncAudio(timeMs: number, playing: boolean, playbackRate?: number): void;
+  setAudioMuted(muted: boolean): void;
+  setCheckerboard(enabled: boolean): void;
+  resize(width: number, height: number): void;
+  clear(bgcolor?: string): void;
+  dispose(): void;
+}
+
+/** Backwards-compatible alias */
+export type AmRenderer = AmSceneRenderer;
