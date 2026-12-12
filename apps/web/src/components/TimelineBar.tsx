@@ -1,5 +1,14 @@
-import { useMemo, useRef, useState, type PointerEvent } from 'react';
-import type { AmLayer, AmProject } from '@web-motion/am-core';
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type MouseEvent as ReactMouseEvent,
+  type PointerEvent,
+} from 'react';
+import type { AmKeyable, AmLayer, AmProject } from '@web-motion/am-core';
+import type { NewLayerPreset, ProjectEditorActions } from '../editorTypes.js';
+import '../editor-stage-timeline.css';
 
 export interface TimelineBarProps {
   project: AmProject | null;
@@ -19,10 +28,56 @@ export interface TimelineBarProps {
   onChangePlaybackRate: (rate: number) => void;
   onToggleMute: () => void;
   onSelectLayer: (layerId: string) => void;
+  editor?: ProjectEditorActions;
 }
 
 const SPEED_OPTIONS = [0.25, 0.5, 1, 2] as const;
 const ZOOM_OPTIONS = [1, 2, 4] as const;
+const DRAG_THRESHOLD_PX = 3;
+const SNAP_THRESHOLD_MS = 80;
+const KF_DEDUP_MS = 20;
+const MIN_CLIP_DURATION_MS = 32;
+
+const ADD_LAYER_OPTIONS: ReadonlyArray<{
+  preset: NewLayerPreset;
+  label: string;
+  color: string;
+}> = [
+  { preset: 'rect', label: 'Rectangle', color: '#14d8a3' },
+  { preset: 'circle', label: 'Circle / Ellipse', color: '#2dd4bf' },
+  { preset: 'text', label: 'Text Layer', color: '#38bdf8' },
+  { preset: 'nullobj', label: 'Null Object', color: '#94a3b8' },
+  { preset: 'camera', label: '2.5D Camera', color: '#f43f5e' },
+];
+
+type ClipDragMode = 'move' | 'trim-start' | 'trim-end';
+
+interface ClipDragSession {
+  mode: ClipDragMode;
+  layerId: string;
+  pointerId: number;
+  startClientX: number;
+  origStart: number;
+  origEnd: number;
+  activated: boolean;
+}
+
+interface ClipDragVisual {
+  mode: ClipDragMode;
+  layerId: string;
+  startTime: number;
+  endTime: number;
+  clientX: number;
+  clientY: number;
+  snappedMs: number | null;
+}
+
+interface TimelineKeyframeMarker {
+  sceneTimeMs: number;
+  pctInClip: number;
+  count: number;
+  effectOnly: boolean;
+}
 
 function formatSmpte(ms: number, fps: number): string {
   const safeMs = Math.max(0, Number.isFinite(ms) ? ms : 0);
@@ -94,6 +149,91 @@ function isLayerHidden(layer: AmLayer, hiddenOverrides: Record<string, boolean>)
   return Boolean(layer.hidden);
 }
 
+function collectLayerKeyframes(layer: AmLayer, totalTime: number): TimelineKeyframeMarker[] {
+  const duration = layer.endTime - layer.startTime;
+  if (duration <= 0 || totalTime <= 0) return [];
+
+  const visStart = Math.max(0, Math.min(totalTime, layer.startTime));
+  const visEnd = Math.max(visStart, Math.min(totalTime, layer.endTime));
+  const visSpan = visEnd - visStart;
+  if (visSpan <= 0) return [];
+
+  const raw: Array<{ ms: number; isEffect: boolean }> = [];
+
+  const pushKeyable = (keyable: AmKeyable<unknown> | undefined, isEffect: boolean) => {
+    if (!keyable || !keyable.keyed || keyable.keyframes.length === 0) return;
+    for (const kf of keyable.keyframes) {
+      if (!Number.isFinite(kf.t)) continue;
+      const sceneMs = Math.round(layer.startTime + kf.t * duration);
+      if (sceneMs >= layer.startTime && sceneMs <= layer.endTime && sceneMs >= visStart && sceneMs <= visEnd) {
+        raw.push({ ms: sceneMs, isEffect });
+      }
+    }
+  };
+
+  pushKeyable(layer.transform.location, false);
+  pushKeyable(layer.transform.pivot, false);
+  pushKeyable(layer.transform.rotation, false);
+  pushKeyable(layer.transform.scale, false);
+  pushKeyable(layer.transform.skew, false);
+  pushKeyable(layer.transform.opacity, false);
+  pushKeyable(layer.fillColor, false);
+
+  for (const eff of layer.effects) {
+    for (const prop of eff.propertyList) {
+      if (!prop.keyed || prop.keyframes.length === 0) continue;
+      for (const kf of prop.keyframes) {
+        if (!Number.isFinite(kf.t)) continue;
+        const sceneMs = Math.round(layer.startTime + kf.t * duration);
+        if (sceneMs >= layer.startTime && sceneMs <= layer.endTime && sceneMs >= visStart && sceneMs <= visEnd) {
+          raw.push({ ms: sceneMs, isEffect: true });
+        }
+      }
+    }
+  }
+
+  if (raw.length === 0) return [];
+  raw.sort((a, b) => a.ms - b.ms);
+
+  const deduped: TimelineKeyframeMarker[] = [];
+  for (const item of raw) {
+    const prev = deduped[deduped.length - 1];
+    if (prev && Math.abs(item.ms - prev.sceneTimeMs) <= KF_DEDUP_MS) {
+      prev.count += 1;
+      if (!item.isEffect) {
+        prev.effectOnly = false;
+      }
+    } else {
+      const pctInClip = Math.min(100, Math.max(0, ((item.ms - visStart) / visSpan) * 100));
+      deduped.push({
+        sceneTimeMs: item.ms,
+        pctInClip,
+        count: 1,
+        effectOnly: item.isEffect,
+      });
+    }
+  }
+
+  return deduped;
+}
+
+function findSnapCandidate(
+  timeMs: number,
+  targets: readonly number[],
+  thresholdMs: number,
+): number | null {
+  let bestTarget: number | null = null;
+  let bestDist = thresholdMs + 1;
+  for (const target of targets) {
+    const dist = Math.abs(timeMs - target);
+    if (dist <= thresholdMs && dist < bestDist) {
+      bestDist = dist;
+      bestTarget = target;
+    }
+  }
+  return bestTarget;
+}
+
 export function TimelineBar({
   project,
   currentTimeMs,
@@ -112,10 +252,17 @@ export function TimelineBar({
   onChangePlaybackRate,
   onToggleMute,
   onSelectLayer,
+  editor,
 }: TimelineBarProps) {
   const [timelineZoom, setTimelineZoom] = useState<number>(1);
+  const [addMenuPos, setAddMenuPos] = useState<{ left: number; bottom: number } | null>(null);
+  const [dragVisual, setDragVisual] = useState<ClipDragVisual | null>(null);
+
   const scrubbingRef = useRef(false);
   const rulerTrackRef = useRef<HTMLDivElement | null>(null);
+  const clipDragRef = useRef<ClipDragSession | null>(null);
+  const addBtnRef = useRef<HTMLButtonElement | null>(null);
+  const addPopoverRef = useRef<HTMLDivElement | null>(null);
 
   const totalTime = project?.scene.totalTime && project.scene.totalTime > 0 ? project.scene.totalTime : 0;
   const fps = project?.scene.fps && project.scene.fps > 0 ? project.scene.fps : 60;
@@ -127,10 +274,72 @@ export function TimelineBar({
     return [...project.layers].reverse();
   }, [project]);
 
+  const selectedLayer = useMemo(() => {
+    if (!project || !selectedLayerId) return null;
+    return project.layers.find((l) => l.id === selectedLayerId) ?? null;
+  }, [project, selectedLayerId]);
+
   const sortedBookmarks = useMemo(() => {
     if (!project) return [];
     return [...project.bookmarks].filter((t) => Number.isFinite(t) && t >= 0).sort((a, b) => a - b);
   }, [project]);
+
+  const hasBookmarkAtPlayhead = useMemo(() => {
+    const roundedNow = Math.round(currentTimeMs);
+    return sortedBookmarks.some((bm) => Math.abs(bm - roundedNow) <= 25);
+  }, [sortedBookmarks, currentTimeMs]);
+
+  const canSplitSelected = Boolean(
+    editor &&
+      project &&
+      selectedLayer &&
+      !selectedLayer.locked &&
+      selectedLayer.startTime + 32 < currentTimeMs &&
+      currentTimeMs < selectedLayer.endTime - 32,
+  );
+
+  const keyframesByLayerId = useMemo(() => {
+    const map = new Map<string, TimelineKeyframeMarker[]>();
+    if (!project || totalTime <= 0) return map;
+    for (const layer of project.layers) {
+      map.set(layer.id, collectLayerKeyframes(layer, totalTime));
+    }
+    return map;
+  }, [project, totalTime]);
+
+  const snapTargets = useMemo(() => {
+    const targets: number[] = [Math.round(currentTimeMs)];
+    for (const bm of sortedBookmarks) {
+      targets.push(Math.round(bm));
+    }
+    return targets;
+  }, [currentTimeMs, sortedBookmarks]);
+
+  // Close the + Layer popover on outside click or Escape
+  useEffect(() => {
+    if (!addMenuPos) return;
+    const onPointerDown = (e: globalThis.PointerEvent) => {
+      const target = e.target as Node | null;
+      if (
+        target &&
+        (addPopoverRef.current?.contains(target) || addBtnRef.current?.contains(target))
+      ) {
+        return;
+      }
+      setAddMenuPos(null);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setAddMenuPos(null);
+      }
+    };
+    window.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [addMenuPos]);
 
   const ticks = useMemo(() => {
     if (totalTime <= 0) return [];
@@ -157,6 +366,10 @@ export function TimelineBar({
   }, [totalTime, timelineZoom]);
 
   const playheadPct = totalTime > 0 ? Math.min(100, Math.max(0, (currentTimeMs / totalTime) * 100)) : 0;
+  const snapGuidePct =
+    dragVisual?.snappedMs !== null && dragVisual?.snappedMs !== undefined && totalTime > 0
+      ? Math.min(100, Math.max(0, (dragVisual.snappedMs / totalTime) * 100))
+      : null;
 
   const seekFromClientX = (clientX: number, targetEl: HTMLElement | null) => {
     if (!project || totalTime <= 0) return;
@@ -187,6 +400,194 @@ export function TimelineBar({
     if (event.currentTarget.hasPointerCapture(event.pointerId)) {
       event.currentTarget.releasePointerCapture(event.pointerId);
     }
+  };
+
+  const startClipDrag = (
+    event: PointerEvent<HTMLElement>,
+    layer: AmLayer,
+    mode: ClipDragMode,
+  ) => {
+    if (!editor || !project || totalTime <= 0) return;
+    if (event.button !== 0) return;
+
+    event.stopPropagation();
+    onSelectLayer(layer.id);
+
+    if (layer.locked) return;
+
+    clipDragRef.current = {
+      mode,
+      layerId: layer.id,
+      pointerId: event.pointerId,
+      startClientX: event.clientX,
+      origStart: layer.startTime,
+      origEnd: layer.endTime,
+      activated: mode !== 'move',
+    };
+
+    event.currentTarget.setPointerCapture(event.pointerId);
+
+    if (mode !== 'move') {
+      setDragVisual({
+        mode,
+        layerId: layer.id,
+        startTime: layer.startTime,
+        endTime: layer.endTime,
+        clientX: event.clientX,
+        clientY: event.clientY,
+        snappedMs: null,
+      });
+    }
+  };
+
+  const handleClipDragMove = (event: PointerEvent<HTMLElement>) => {
+    const drag = clipDragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId || !editor || totalTime <= 0) return;
+
+    event.stopPropagation();
+
+    const deltaPx = event.clientX - drag.startClientX;
+    if (!drag.activated) {
+      if (Math.abs(deltaPx) < DRAG_THRESHOLD_PX) return;
+      drag.activated = true;
+    }
+
+    const trackRect = rulerTrackRef.current?.getBoundingClientRect();
+    if (!trackRect || trackRect.width <= 0) return;
+
+    const deltaMs = (deltaPx / trackRect.width) * totalTime;
+    const snapEnabled = !event.altKey;
+    const maxBound = Math.max(totalTime, drag.origEnd);
+    const minDur = Math.min(MIN_CLIP_DURATION_MS, Math.max(1, drag.origEnd - drag.origStart));
+
+    let nextStart = drag.origStart;
+    let nextEnd = drag.origEnd;
+    let snappedMs: number | null = null;
+
+    if (drag.mode === 'move') {
+      const duration = Math.max(1, drag.origEnd - drag.origStart);
+      const maxStart = Math.max(0, maxBound - duration);
+      const rawStart = Math.max(0, Math.min(maxStart, drag.origStart + deltaMs));
+      const rawEnd = rawStart + duration;
+
+      if (snapEnabled) {
+        const startSnap = findSnapCandidate(rawStart, snapTargets, SNAP_THRESHOLD_MS);
+        const endSnap = findSnapCandidate(rawEnd, snapTargets, SNAP_THRESHOLD_MS);
+        const startDist = startSnap !== null ? Math.abs(rawStart - startSnap) : Infinity;
+        const endDist = endSnap !== null ? Math.abs(rawEnd - endSnap) : Infinity;
+
+        if (startSnap !== null && startDist <= endDist && startSnap >= 0 && startSnap + duration <= maxBound) {
+          nextStart = Math.round(startSnap);
+          nextEnd = Math.round(startSnap + duration);
+          snappedMs = startSnap;
+        } else if (endSnap !== null && endSnap - duration >= 0 && endSnap <= maxBound) {
+          nextEnd = Math.round(endSnap);
+          nextStart = Math.round(endSnap - duration);
+          snappedMs = endSnap;
+        } else {
+          nextStart = Math.round(rawStart);
+          nextEnd = Math.round(rawStart + duration);
+        }
+      } else {
+        nextStart = Math.round(rawStart);
+        nextEnd = Math.round(rawStart + duration);
+      }
+
+      editor.updateLayerTiming(
+        drag.layerId,
+        nextStart,
+        nextEnd,
+        false,
+        `timeline:move:${drag.layerId}`,
+      );
+    } else if (drag.mode === 'trim-start') {
+      const maxStart = drag.origEnd - minDur;
+      let rawStart = Math.max(0, Math.min(maxStart, drag.origStart + deltaMs));
+      if (snapEnabled) {
+        const snapped = findSnapCandidate(rawStart, snapTargets, SNAP_THRESHOLD_MS);
+        if (snapped !== null && snapped >= 0 && snapped <= maxStart) {
+          rawStart = snapped;
+          snappedMs = snapped;
+        }
+      }
+      nextStart = Math.round(rawStart);
+      nextEnd = drag.origEnd;
+      editor.updateLayerTiming(
+        drag.layerId,
+        nextStart,
+        nextEnd,
+        true,
+        `timeline:trim-start:${drag.layerId}`,
+      );
+    } else {
+      const minEnd = drag.origStart + minDur;
+      let rawEnd = Math.max(minEnd, Math.min(maxBound, drag.origEnd + deltaMs));
+      if (snapEnabled) {
+        const snapped = findSnapCandidate(rawEnd, snapTargets, SNAP_THRESHOLD_MS);
+        if (snapped !== null && snapped >= minEnd && snapped <= maxBound) {
+          rawEnd = snapped;
+          snappedMs = snapped;
+        }
+      }
+      nextStart = drag.origStart;
+      nextEnd = Math.round(rawEnd);
+      editor.updateLayerTiming(
+        drag.layerId,
+        nextStart,
+        nextEnd,
+        true,
+        `timeline:trim-end:${drag.layerId}`,
+      );
+    }
+
+    setDragVisual({
+      mode: drag.mode,
+      layerId: drag.layerId,
+      startTime: nextStart,
+      endTime: nextEnd,
+      clientX: event.clientX,
+      clientY: event.clientY,
+      snappedMs,
+    });
+  };
+
+  const endClipDrag = (event: PointerEvent<HTMLElement>) => {
+    const drag = clipDragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    clipDragRef.current = null;
+    setDragVisual(null);
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+  };
+
+  const handleToggleAddMenu = () => {
+    if (addMenuPos) {
+      setAddMenuPos(null);
+      return;
+    }
+    const btn = addBtnRef.current;
+    if (!btn) return;
+    const rect = btn.getBoundingClientRect();
+    const clampedLeft = Math.max(8, Math.min(rect.left, window.innerWidth - 164));
+    const bottom = Math.max(8, window.innerHeight - rect.top + 6);
+    setAddMenuPos({ left: clampedLeft, bottom });
+  };
+
+  const handleBookmarkClick = (e: ReactMouseEvent<HTMLButtonElement>, bmMs: number) => {
+    e.stopPropagation();
+    if (editor && e.altKey) {
+      editor.toggleBookmarkAtTime(Math.round(bmMs));
+      return;
+    }
+    onSeek(Math.min(totalTime, Math.max(0, bmMs)));
+  };
+
+  const handleBookmarkContextMenu = (e: ReactMouseEvent<HTMLButtonElement>, bmMs: number) => {
+    if (!editor) return;
+    e.preventDefault();
+    e.stopPropagation();
+    editor.toggleBookmarkAtTime(Math.round(bmMs));
   };
 
   return (
@@ -369,6 +770,86 @@ export function TimelineBar({
               </svg>
             )}
           </button>
+
+          {editor && (
+            <>
+              <div className="wm-divider" style={{ margin: '0 4px' }} />
+              <div className="wm-tl-edit-tools" role="group" aria-label="Timeline editing tools">
+                <button
+                  ref={addBtnRef}
+                  type="button"
+                  className="wm-tl-tool-btn is-accent"
+                  disabled={!project}
+                  onClick={handleToggleAddMenu}
+                  title="Add a new layer (Rect, Circle, Text, Null, Camera)"
+                  aria-expanded={Boolean(addMenuPos)}
+                >
+                  + Layer
+                </button>
+
+                <button
+                  type="button"
+                  className="wm-tl-tool-btn"
+                  disabled={!canSplitSelected}
+                  onClick={() => {
+                    if (selectedLayer) {
+                      editor.splitLayerAtTime(selectedLayer.id, Math.round(currentTimeMs));
+                    }
+                  }}
+                  title={
+                    canSplitSelected
+                      ? `Split "${selectedLayer?.label || selectedLayer?.id}" at ${formatSmpte(currentTimeMs, fps)}`
+                      : 'Select an unlocked layer spanning the playhead to split'
+                  }
+                >
+                  ✂ Split
+                </button>
+
+                <button
+                  type="button"
+                  className={`wm-tl-tool-btn ${hasBookmarkAtPlayhead ? 'is-mark-active' : ''}`}
+                  disabled={!project}
+                  onClick={() => editor.toggleBookmarkAtTime(Math.round(currentTimeMs))}
+                  title={
+                    hasBookmarkAtPlayhead
+                      ? 'Remove beat bookmark at playhead'
+                      : 'Add beat bookmark at playhead'
+                  }
+                  aria-pressed={hasBookmarkAtPlayhead}
+                >
+                  ◆ Mark
+                </button>
+
+                <button
+                  type="button"
+                  className="wm-tl-tool-btn"
+                  disabled={!project || !selectedLayerId}
+                  onClick={() => {
+                    if (selectedLayerId) {
+                      editor.duplicateLayer(selectedLayerId);
+                    }
+                  }}
+                  title="Duplicate selected layer"
+                >
+                  ⧉ Dup
+                </button>
+
+                <button
+                  type="button"
+                  className="wm-tl-tool-btn is-danger"
+                  disabled={!project || !selectedLayerId || Boolean(selectedLayer?.locked)}
+                  onClick={() => {
+                    if (selectedLayerId) {
+                      editor.deleteLayer(selectedLayerId);
+                    }
+                  }}
+                  title="Delete selected layer"
+                >
+                  ✕ Del
+                </button>
+              </div>
+            </>
+          )}
         </div>
 
         <div className="wm-timecode wm-mono">
@@ -377,8 +858,8 @@ export function TimelineBar({
             <span className="wm-timecode-sep"> / </span>
             <span>{formatSmpte(totalTime, fps)}</span>
           </span>
-          <span className="wm-timecode-sep">·</span>
-          <span>
+          <span className="wm-timecode-sep wm-timecode-extra">·</span>
+          <span className="wm-timecode-extra">
             Frame {currentFrame} / {totalFrames} ({fps} fps)
           </span>
         </div>
@@ -404,6 +885,34 @@ export function TimelineBar({
           </div>
         </div>
       </div>
+
+      {/* Quick Add Layer Popover */}
+      {editor && addMenuPos && (
+        <div
+          ref={addPopoverRef}
+          className="wm-tl-add-popover"
+          style={{ left: `${addMenuPos.left}px`, bottom: `${addMenuPos.bottom}px` }}
+          role="menu"
+          aria-label="Add layer preset"
+        >
+          <div className="wm-tl-add-popover-head">New Layer</div>
+          {ADD_LAYER_OPTIONS.map((opt) => (
+            <button
+              key={opt.preset}
+              type="button"
+              className="wm-tl-add-option"
+              role="menuitem"
+              onClick={() => {
+                editor.addLayer(opt.preset);
+                setAddMenuPos(null);
+              }}
+            >
+              <span className="wm-tl-add-dot" style={{ backgroundColor: opt.color }} />
+              <span>{opt.label}</span>
+            </button>
+          ))}
+        </div>
+      )}
 
       <div className="wm-timeline-scroll">
         {project ? (
@@ -447,12 +956,14 @@ export function TimelineBar({
                       type="button"
                       className="wm-bookmark-pin"
                       style={{ left: `${pct}%` }}
-                      title={`Bookmark #${idx + 1} · ${formatSmpte(bmMs, fps)} (${bmMs} ms)`}
+                      title={
+                        editor
+                          ? `Bookmark #${idx + 1} · ${formatSmpte(bmMs, fps)} (${bmMs} ms) — Click to jump, Alt+Click or Right-click to remove`
+                          : `Bookmark #${idx + 1} · ${formatSmpte(bmMs, fps)} (${bmMs} ms)`
+                      }
                       onPointerDown={(e) => e.stopPropagation()}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onSeek(Math.min(totalTime, Math.max(0, bmMs)));
-                      }}
+                      onClick={(e) => handleBookmarkClick(e, bmMs)}
+                      onContextMenu={(e) => handleBookmarkContextMenu(e, bmMs)}
                     >
                       <span className="wm-bookmark-diamond" />
                     </button>
@@ -469,7 +980,11 @@ export function TimelineBar({
                 const widthPct = Math.max(0.35, endPct - startPct);
                 const selected = selectedLayerId === layer.id;
                 const hidden = isLayerHidden(layer, hiddenOverrides);
+                const locked = Boolean(layer.locked);
+                const editable = Boolean(editor && !locked);
+                const isDraggingThis = dragVisual?.layerId === layer.id;
                 const displayName = layer.label || `#${layer.id}`;
+                const keyframes = keyframesByLayerId.get(layer.id) ?? [];
 
                 return (
                   <div
@@ -479,7 +994,7 @@ export function TimelineBar({
                     <div
                       className="wm-track-label"
                       onClick={() => onSelectLayer(layer.id)}
-                      title={`${displayName} (${layer.tag})`}
+                      title={`${displayName} (${layer.tag})${locked ? ' · Locked' : ''}`}
                     >
                       <span
                         className="wm-track-dot"
@@ -495,27 +1010,104 @@ export function TimelineBar({
                       onPointerUp={handleScrubPointerUp}
                     >
                       <div
-                        className={`wm-clip-bar ${getTagClipClass(layer.tag)} ${selected ? 'is-selected' : ''}`}
+                        className={`wm-clip-bar ${getTagClipClass(layer.tag)} ${selected ? 'is-selected' : ''} ${
+                          editable ? 'is-editable' : ''
+                        } ${locked ? 'is-locked' : ''} ${isDraggingThis ? 'is-dragging' : ''}`}
                         style={{
                           left: `${startPct}%`,
                           width: `${widthPct}%`,
                         }}
-                        title={`${displayName} · ${layer.startTime}–${layer.endTime} ms${layer.effects.length > 0 ? ` · ${layer.effects.length} fx` : ''}`}
+                        title={`${displayName} · ${layer.startTime}–${layer.endTime} ms${
+                          layer.effects.length > 0 ? ` · ${layer.effects.length} fx` : ''
+                        }${
+                          editable
+                            ? ' — Drag clip to move (Alt: no snap), drag edges to trim'
+                            : locked
+                              ? ' · Locked'
+                              : ''
+                        }`}
                         onPointerDown={(e) => {
-                          onSelectLayer(layer.id);
-                          // Allow scrubbing from anywhere on the lane while also selecting the clip
-                          if (e.button === 0) {
-                            scrubbingRef.current = true;
-                            const lane = e.currentTarget.parentElement;
-                            if (lane) {
-                              lane.setPointerCapture(e.pointerId);
-                              seekFromClientX(e.clientX, lane);
+                          if (editor) {
+                            startClipDrag(e, layer, 'move');
+                          } else {
+                            onSelectLayer(layer.id);
+                            if (e.button === 0) {
+                              scrubbingRef.current = true;
+                              const lane = e.currentTarget.parentElement;
+                              if (lane) {
+                                lane.setPointerCapture(e.pointerId);
+                                seekFromClientX(e.clientX, lane);
+                              }
                             }
+                            e.stopPropagation();
                           }
-                          e.stopPropagation();
                         }}
+                        onPointerMove={editor ? handleClipDragMove : undefined}
+                        onPointerUp={editor ? endClipDrag : undefined}
+                        onPointerCancel={editor ? endClipDrag : undefined}
                       >
-                        <span className="wm-clip-bar-text">{displayName}</span>
+                        <div className="wm-clip-content">
+                          {locked && (
+                            <span className="wm-clip-lock-badge" aria-hidden="true">
+                              🔒
+                            </span>
+                          )}
+                          <span className="wm-clip-bar-text">{displayName}</span>
+                        </div>
+
+                        {/* Left & Right 6px Edge Trim Handles */}
+                        {editable && (
+                          <>
+                            <div
+                              className={`wm-clip-trim-handle is-left ${
+                                isDraggingThis && dragVisual?.mode === 'trim-start' ? 'is-active' : ''
+                              }`}
+                              title="Trim clip start (preserves keyframe scene times · Alt: no snap)"
+                              onPointerDown={(e) => startClipDrag(e, layer, 'trim-start')}
+                              onPointerMove={handleClipDragMove}
+                              onPointerUp={endClipDrag}
+                              onPointerCancel={endClipDrag}
+                            />
+                            <div
+                              className={`wm-clip-trim-handle is-right ${
+                                isDraggingThis && dragVisual?.mode === 'trim-end' ? 'is-active' : ''
+                              }`}
+                              title="Trim clip end (preserves keyframe scene times · Alt: no snap)"
+                              onPointerDown={(e) => startClipDrag(e, layer, 'trim-end')}
+                              onPointerMove={handleClipDragMove}
+                              onPointerUp={endClipDrag}
+                              onPointerCancel={endClipDrag}
+                            />
+                          </>
+                        )}
+
+                        {/* Keyframe Diamonds Inside Clip Bar */}
+                        {keyframes.map((kf, kIdx) => {
+                          const atPlayhead = Math.abs(currentTimeMs - kf.sceneTimeMs) <= 20;
+                          return (
+                            <button
+                              key={`${layer.id}-kf-${kf.sceneTimeMs}-${kIdx}`}
+                              type="button"
+                              className="wm-kf-diamond-btn"
+                              style={{ left: `${kf.pctInClip}%` }}
+                              title={`Keyframe · ${formatSmpte(kf.sceneTimeMs, fps)} (${kf.sceneTimeMs} ms)${
+                                kf.count > 1 ? ` · ${kf.count} props` : ''
+                              }`}
+                              onPointerDown={(e) => e.stopPropagation()}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onSelectLayer(layer.id);
+                                onSeek(kf.sceneTimeMs);
+                              }}
+                            >
+                              <span
+                                className={`wm-kf-diamond ${kf.effectOnly ? 'is-effect' : ''} ${
+                                  atPlayhead ? 'is-at-playhead' : ''
+                                }`}
+                              />
+                            </button>
+                          );
+                        })}
                       </div>
                     </div>
                   </div>
@@ -523,7 +1115,7 @@ export function TimelineBar({
               })}
             </div>
 
-            {/* Synchronized Bookmark Vertical Guides + Playhead */}
+            {/* Synchronized Bookmark Vertical Guides, Active Snap Guide + Playhead */}
             <div className="wm-timeline-overlay">
               {sortedBookmarks.map((bmMs, idx) => {
                 const pct = totalTime > 0 ? Math.min(100, Math.max(0, (bmMs / totalTime) * 100)) : 0;
@@ -535,6 +1127,9 @@ export function TimelineBar({
                   />
                 );
               })}
+              {snapGuidePct !== null && (
+                <div className="wm-snap-guide" style={{ left: `${snapGuidePct}%` }} />
+              )}
               <div className="wm-playhead-line" style={{ left: `${playheadPct}%` }}>
                 <div className="wm-playhead-head" />
               </div>
@@ -547,6 +1142,25 @@ export function TimelineBar({
           </div>
         )}
       </div>
+
+      {/* Floating Clip Timing Pill During Move / Trim */}
+      {dragVisual && (
+        <div
+          className="wm-tl-drag-readout wm-mono"
+          style={{
+            left: `${Math.max(90, Math.min(dragVisual.clientX, window.innerWidth - 90))}px`,
+            top: `${Math.max(28, dragVisual.clientY - 14)}px`,
+          }}
+        >
+          <span>
+            {formatSmpte(dragVisual.startTime, fps)} – {formatSmpte(dragVisual.endTime, fps)}
+          </span>
+          <span className="wm-timecode-sep">
+            ({((dragVisual.endTime - dragVisual.startTime) / 1000).toFixed(2)}s)
+          </span>
+          {dragVisual.snappedMs !== null && <span className="wm-tl-drag-snap-pill">SNAP</span>}
+        </div>
+      )}
     </footer>
   );
 }

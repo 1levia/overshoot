@@ -1,0 +1,1669 @@
+/**
+ * Pure, immutable project editing mutations for Alight Motion projects.
+ * Every exported function returns a new `AmProject` (or sub-structure) without
+ * mutating any input object, and produces structures that serialize cleanly via
+ * `serializeProject` and round-trip through `parseProject`.
+ */
+
+import { parseAmColor, SOLID_WHITE } from '../color.js';
+import { calcCameraZoom } from '../eval/camera.js';
+import type {
+  AmCameraProperties,
+  AmEdgeDecoration,
+  AmEffect,
+  AmKeyable,
+  AmKeyableCBKnot,
+  AmKeyframe,
+  AmLayer,
+  AmPathContour,
+  AmPathData,
+  AmPathStroke,
+  AmProject,
+  AmProperty,
+  AmPropertyType,
+  AmPropertyValue,
+  AmSceneMeta,
+  AmTextData,
+  AmTransform,
+  SolidColor,
+  Vec2,
+  Vec3,
+} from '../types.js';
+
+export type NewLayerPreset = 'rect' | 'circle' | 'text' | 'nullobj' | 'camera';
+
+export type EditableTransformProp =
+  | 'location'
+  | 'pivot'
+  | 'rotation'
+  | 'scale'
+  | 'skew'
+  | 'opacity';
+
+export type EditableTransformValue<P extends EditableTransformProp = EditableTransformProp> =
+  P extends 'location'
+    ? Vec3
+    : P extends 'pivot' | 'scale' | 'skew'
+      ? Vec2
+      : P extends 'rotation' | 'opacity'
+        ? number
+        : never;
+
+const DEFAULT_KEYFRAME_EPSILON = 1e-3;
+const MIN_LAYER_DURATION_MS = 16;
+const DEFAULT_NEW_LAYER_DURATION_MS = 3000;
+
+let lastGeneratedLayerId = 0;
+
+function normalizeZero(n: number): number {
+  return n === 0 ? 0 : n;
+}
+
+function cloneValue<T>(value: T): T {
+  if (value === null || typeof value !== 'object') {
+    return value;
+  }
+  return structuredClone(value);
+}
+
+function staticKeyable<T>(value: T): AmKeyable<T> {
+  return {
+    value: cloneValue(value),
+    keyframes: [],
+    keyed: false,
+  };
+}
+
+function normalizePropertyType(rawType: string): AmPropertyType {
+  switch (rawType.trim().toLowerCase()) {
+    case 'float':
+    case 'double':
+      return 'float';
+    case 'int':
+    case 'integer':
+      return 'int';
+    case 'bool':
+    case 'boolean':
+      return 'bool';
+    case 'color':
+      return 'color';
+    case 'vec2':
+      return 'vec2';
+    case 'vec3':
+      return 'vec3';
+    case 'vec4':
+      return 'vec4';
+    case 'quat':
+      return 'quat';
+    case 'string':
+    case 'uri':
+      return 'string';
+    case 'gradient':
+      return 'gradient';
+    case 'path':
+      return 'path';
+    default:
+      return 'unknown';
+  }
+}
+
+function createDefaultTransform(location: Vec3): AmTransform {
+  return {
+    location: staticKeyable<Vec3>(location),
+    hasExplicitLocation: true,
+    pivot: staticKeyable<Vec2>({ x: 0, y: 0 }),
+    rotation: staticKeyable<number>(0),
+    scale: staticKeyable<Vec2>({ x: 1, y: 1 }),
+    skew: staticKeyable<Vec2>({ x: 0, y: 0 }),
+    opacity: staticKeyable<number>(1),
+    size: staticKeyable<number>(1),
+    orientation: staticKeyable<number>(0),
+  };
+}
+
+function createDefaultCameraProperties(): AmCameraProperties {
+  return {
+    type: 'perspective',
+    fov: staticKeyable<number>(60),
+    focusBlurEnabled: false,
+    focusDistance: staticKeyable<number>(500),
+    focusDepthOfField: staticKeyable<number>(100),
+    focusBlurStrength: staticKeyable<number>(0.5),
+    fogEnabled: false,
+    fogColor: staticKeyable<SolidColor>({ ...SOLID_WHITE }),
+    fogNearZ: staticKeyable<number>(0),
+    fogFarZ: staticKeyable<number>(500),
+  };
+}
+
+function collectLayerIds(project: AmProject, ids: Set<string>): void {
+  for (const layer of project.layers) {
+    if (layer.id) {
+      ids.add(layer.id);
+    }
+    if (layer.nestedScene) {
+      collectLayerIds(layer.nestedScene, ids);
+    }
+  }
+}
+
+function syncEffectIds(effects: readonly AmEffect[]): string[] {
+  const out: string[] = [];
+  for (const eff of effects) {
+    if (eff.id) {
+      out.push(eff.id);
+    }
+  }
+  return out;
+}
+
+function rebuildEffectPropertiesMap(propertyList: readonly AmProperty[]): Record<string, AmProperty> {
+  const map: Record<string, AmProperty> = {};
+  for (const prop of propertyList) {
+    if (prop.name) {
+      map[prop.name] = prop;
+    }
+  }
+  return map;
+}
+
+function getNormalizedPropertyList(effect: AmEffect): AmProperty[] {
+  return effect.propertyList.length > 0
+    ? effect.propertyList
+    : Object.values(effect.properties);
+}
+
+function propToKeyable(prop: AmProperty): AmKeyable<AmPropertyValue> {
+  const keyable: AmKeyable<AmPropertyValue> = {
+    value: prop.value,
+    keyframes: prop.keyframes,
+    keyed: prop.keyed,
+  };
+  if (prop.smoothing !== undefined) {
+    keyable.smoothing = prop.smoothing;
+  }
+  if (prop.animators !== undefined) {
+    keyable.animators = prop.animators;
+  }
+  return keyable;
+}
+
+function applyKeyableToProp(
+  prop: AmProperty,
+  keyable: AmKeyable<AmPropertyValue>,
+): AmProperty {
+  const next: AmProperty = {
+    name: prop.name,
+    type: prop.type,
+    rawType: prop.rawType,
+    value: keyable.value,
+    keyframes: keyable.keyframes,
+    keyed: keyable.keyed,
+  };
+  if (keyable.smoothing !== undefined) {
+    next.smoothing = keyable.smoothing;
+  }
+  if (keyable.animators !== undefined) {
+    next.animators = keyable.animators;
+  }
+  return next;
+}
+
+function mapLayerById(
+  project: AmProject,
+  layerId: string,
+  updater: (layer: AmLayer) => AmLayer,
+): AmProject {
+  const idx = project.layers.findIndex((l) => l.id === layerId);
+  if (idx === -1) {
+    return project;
+  }
+  const original = project.layers[idx]!;
+  const updated = updater(original);
+  if (updated === original) {
+    return project;
+  }
+  const nextLayers = [...project.layers];
+  nextLayers[idx] = updated;
+  return {
+    ...project,
+    layers: nextLayers,
+  };
+}
+
+function wouldCreateParentCycle(
+  layers: readonly AmLayer[],
+  layerId: string,
+  candidateParentId: string,
+): boolean {
+  if (candidateParentId === layerId) {
+    return true;
+  }
+  const byId = new Map<string, AmLayer>();
+  for (const l of layers) {
+    byId.set(l.id, l);
+  }
+  const visited = new Set<string>([layerId]);
+  let curr: string | undefined = candidateParentId;
+  while (curr && curr !== '0') {
+    if (visited.has(curr)) {
+      return true;
+    }
+    visited.add(curr);
+    curr = byId.get(curr)?.parent;
+  }
+  return false;
+}
+
+function remapKeyableTime<T>(
+  keyable: AmKeyable<T>,
+  oldStart: number,
+  oldDur: number,
+  newStart: number,
+  newDur: number,
+): AmKeyable<T> {
+  if (keyable.keyframes.length === 0 || oldDur === 0 || newDur === 0) {
+    return keyable;
+  }
+  const nextKeyframes = keyable.keyframes.map((kf) => ({
+    ...kf,
+    t: normalizeZero((oldStart + kf.t * oldDur - newStart) / newDur),
+  }));
+  return {
+    ...keyable,
+    keyframes: nextKeyframes,
+  };
+}
+
+function remapPropertyTime(
+  prop: AmProperty,
+  oldStart: number,
+  oldDur: number,
+  newStart: number,
+  newDur: number,
+): AmProperty {
+  if (prop.keyframes.length === 0 || oldDur === 0 || newDur === 0) {
+    return prop;
+  }
+  return {
+    ...prop,
+    keyframes: prop.keyframes.map((kf) => ({
+      ...kf,
+      t: normalizeZero((oldStart + kf.t * oldDur - newStart) / newDur),
+    })),
+  };
+}
+
+function remapKnotTime(
+  knot: AmKeyableCBKnot,
+  oldStart: number,
+  oldDur: number,
+  newStart: number,
+  newDur: number,
+): AmKeyableCBKnot {
+  const next: AmKeyableCBKnot = {
+    p: remapKeyableTime(knot.p, oldStart, oldDur, newStart, newDur),
+  };
+  if (knot.curveIn !== undefined) {
+    next.curveIn = remapKeyableTime(knot.curveIn, oldStart, oldDur, newStart, newDur);
+  }
+  if (knot.curveOut !== undefined) {
+    next.curveOut = remapKeyableTime(knot.curveOut, oldStart, oldDur, newStart, newDur);
+  }
+  return next;
+}
+
+function remapLayerKeyframes(
+  layer: AmLayer,
+  oldStart: number,
+  oldEnd: number,
+  newStart: number,
+  newEnd: number,
+): AmLayer {
+  const oldDur = oldEnd - oldStart;
+  const newDur = newEnd - newStart;
+  if (oldDur === 0 || newDur === 0 || (oldStart === newStart && oldEnd === newEnd)) {
+    return layer;
+  }
+
+  const tr = layer.transform;
+  const nextTransform: AmTransform = {
+    ...tr,
+    location: remapKeyableTime(tr.location, oldStart, oldDur, newStart, newDur),
+    pivot: remapKeyableTime(tr.pivot, oldStart, oldDur, newStart, newDur),
+    rotation: remapKeyableTime(tr.rotation, oldStart, oldDur, newStart, newDur),
+    scale: remapKeyableTime(tr.scale, oldStart, oldDur, newStart, newDur),
+    skew: remapKeyableTime(tr.skew, oldStart, oldDur, newStart, newDur),
+    opacity: remapKeyableTime(tr.opacity, oldStart, oldDur, newStart, newDur),
+    size: remapKeyableTime(tr.size, oldStart, oldDur, newStart, newDur),
+    orientation: remapKeyableTime(tr.orientation, oldStart, oldDur, newStart, newDur),
+    ...(tr.quat !== undefined
+      ? { quat: remapKeyableTime(tr.quat, oldStart, oldDur, newStart, newDur) }
+      : {}),
+  };
+
+  const nextEffects: AmEffect[] = layer.effects.map((eff) => {
+    const baseList = getNormalizedPropertyList(eff);
+    const nextList = baseList.map((prop) =>
+      remapPropertyTime(prop, oldStart, oldDur, newStart, newDur),
+    );
+    return {
+      ...eff,
+      propertyList: nextList,
+      properties: rebuildEffectPropertiesMap(nextList),
+    };
+  });
+
+  const nextEdgeDecorations: AmEdgeDecoration[] = layer.edgeDecorations.map((deco) => ({
+    ...deco,
+    size: remapKeyableTime(deco.size, oldStart, oldDur, newStart, newDur),
+    color: remapKeyableTime(deco.color, oldStart, oldDur, newStart, newDur),
+    alpha: remapKeyableTime(deco.alpha, oldStart, oldDur, newStart, newDur),
+    offset: remapKeyableTime(deco.offset, oldStart, oldDur, newStart, newDur),
+  }));
+
+  const nextShapeProperties: Record<string, AmProperty> = {};
+  for (const [key, prop] of Object.entries(layer.shapeProperties)) {
+    nextShapeProperties[key] = remapPropertyTime(prop, oldStart, oldDur, newStart, newDur);
+  }
+
+  let nextStroke: AmPathStroke | undefined = layer.stroke;
+  if (layer.stroke) {
+    nextStroke = {
+      ...layer.stroke,
+      size: remapKeyableTime(layer.stroke.size, oldStart, oldDur, newStart, newDur),
+      color: remapKeyableTime(layer.stroke.color, oldStart, oldDur, newStart, newDur),
+    };
+  }
+
+  let nextCamera: AmCameraProperties | undefined = layer.camera;
+  if (layer.camera) {
+    nextCamera = {
+      ...layer.camera,
+      fov: remapKeyableTime(layer.camera.fov, oldStart, oldDur, newStart, newDur),
+      focusDistance: remapKeyableTime(
+        layer.camera.focusDistance,
+        oldStart,
+        oldDur,
+        newStart,
+        newDur,
+      ),
+      focusDepthOfField: remapKeyableTime(
+        layer.camera.focusDepthOfField,
+        oldStart,
+        oldDur,
+        newStart,
+        newDur,
+      ),
+      focusBlurStrength: remapKeyableTime(
+        layer.camera.focusBlurStrength,
+        oldStart,
+        oldDur,
+        newStart,
+        newDur,
+      ),
+      fogColor: remapKeyableTime(layer.camera.fogColor, oldStart, oldDur, newStart, newDur),
+      fogNearZ: remapKeyableTime(layer.camera.fogNearZ, oldStart, oldDur, newStart, newDur),
+      fogFarZ: remapKeyableTime(layer.camera.fogFarZ, oldStart, oldDur, newStart, newDur),
+    };
+  }
+
+  let nextPath: AmPathData | undefined = layer.path;
+  if (layer.path) {
+    const nextContours: AmPathContour[] = layer.path.contours.map((contour) => ({
+      ...contour,
+      knots: contour.knots.map((knot) =>
+        remapKnotTime(knot, oldStart, oldDur, newStart, newDur),
+      ),
+    }));
+    nextPath = {
+      ...layer.path,
+      contours: nextContours,
+    };
+  }
+
+  return {
+    ...layer,
+    transform: nextTransform,
+    effects: nextEffects,
+    edgeDecorations: nextEdgeDecorations,
+    shapeProperties: nextShapeProperties,
+    ...(layer.fillColor !== undefined
+      ? {
+          fillColor: remapKeyableTime(layer.fillColor, oldStart, oldDur, newStart, newDur),
+        }
+      : {}),
+    ...(nextStroke !== undefined ? { stroke: nextStroke } : {}),
+    ...(nextCamera !== undefined ? { camera: nextCamera } : {}),
+    ...(nextPath !== undefined ? { path: nextPath } : {}),
+    ...(layer.gain !== undefined
+      ? { gain: remapKeyableTime(layer.gain, oldStart, oldDur, newStart, newDur) }
+      : {}),
+    ...(layer.speedMap !== undefined
+      ? { speedMap: remapKeyableTime(layer.speedMap, oldStart, oldDur, newStart, newDur) }
+      : {}),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Project Creation & ID Generation
+// ---------------------------------------------------------------------------
+
+/**
+ * Create a clean, empty `AmProject` that serializes cleanly to Alight Motion XML.
+ */
+export function createBlankProject(opts?: {
+  title?: string;
+  width?: number;
+  height?: number;
+  fps?: number;
+  totalTime?: number;
+  bgcolor?: string;
+}): AmProject {
+  const title = opts?.title ?? 'Untitled Project';
+  const width =
+    opts?.width !== undefined && Number.isFinite(opts.width) && opts.width > 0
+      ? Math.round(opts.width)
+      : 1280;
+  const height =
+    opts?.height !== undefined && Number.isFinite(opts.height) && opts.height > 0
+      ? Math.round(opts.height)
+      : 720;
+  const fps =
+    opts?.fps !== undefined && Number.isFinite(opts.fps) && opts.fps > 0 ? opts.fps : 30;
+  const fphs = Math.round(fps * 100);
+  const totalTime =
+    opts?.totalTime !== undefined && Number.isFinite(opts.totalTime) && opts.totalTime >= 0
+      ? Math.round(opts.totalTime)
+      : 5000;
+  const bgcolor = opts?.bgcolor ?? '#ff000000';
+  const bgcolorRgba = parseAmColor(bgcolor);
+
+  return {
+    scene: {
+      title,
+      width,
+      height,
+      fps,
+      fphs,
+      totalTime,
+      bgcolor,
+      bgcolorRgba,
+    },
+    media: [],
+    bookmarks: [],
+    layers: [],
+  };
+}
+
+/**
+ * Generate a unique Alight Motion-style numeric string layer ID guaranteed not
+ * to collide with any existing layer ID across the root project and nested scenes.
+ */
+export function generateUniqueLayerId(project: AmProject): string {
+  const existing = new Set<string>();
+  collectLayerIds(project, existing);
+
+  let candidate = Math.max(Date.now(), lastGeneratedLayerId + 1);
+  while (existing.has(String(candidate))) {
+    candidate += 1;
+  }
+  lastGeneratedLayerId = candidate;
+  return String(candidate);
+}
+
+// ---------------------------------------------------------------------------
+// Layer CRUD & Ordering
+// ---------------------------------------------------------------------------
+
+/**
+ * Add a new preset layer on top of the scene stack (`layers[layers.length - 1]`).
+ */
+export function addLayer(
+  project: AmProject,
+  preset: NewLayerPreset,
+  timeMs: number,
+): { project: AmProject; layerId: string } {
+  const layerId = generateUniqueLayerId(project);
+  const { width, height, totalTime } = project.scene;
+
+  let startTime: number;
+  let endTime: number;
+  if (totalTime < DEFAULT_NEW_LAYER_DURATION_MS) {
+    startTime = 0;
+    endTime = Math.max(totalTime, DEFAULT_NEW_LAYER_DURATION_MS);
+  } else {
+    const safeTime = Number.isFinite(timeMs) ? Math.round(timeMs) : 0;
+    const clampedTime = Math.max(0, Math.min(safeTime, totalTime));
+    startTime = clampedTime;
+    endTime = Math.min(
+      clampedTime + DEFAULT_NEW_LAYER_DURATION_MS,
+      Math.max(totalTime, clampedTime + DEFAULT_NEW_LAYER_DURATION_MS),
+    );
+  }
+
+  const centerX = width / 2;
+  const centerY = height / 2;
+  let layer: AmLayer;
+
+  switch (preset) {
+    case 'rect':
+      layer = {
+        tag: 'shape',
+        id: layerId,
+        label: 'Rectangle',
+        startTime,
+        endTime,
+        fillType: 'color',
+        fillColor: staticKeyable(parseAmColor('#ff14d8a3')),
+        shapeType: '.rect',
+        shapeProperties: {
+          size: {
+            name: 'size',
+            type: 'vec2',
+            rawType: 'vec2',
+            value: { x: 200, y: 200 },
+            keyframes: [],
+            keyed: false,
+          },
+        },
+        transform: createDefaultTransform({ x: centerX, y: centerY, z: 0 }),
+        effects: [],
+        effectIds: [],
+        edgeDecorations: [],
+      };
+      break;
+
+    case 'circle':
+      layer = {
+        tag: 'shape',
+        id: layerId,
+        label: 'Circle',
+        startTime,
+        endTime,
+        fillType: 'color',
+        fillColor: staticKeyable(parseAmColor('#ff38bdf8')),
+        shapeType: '.circle',
+        shapeProperties: {
+          size: {
+            name: 'size',
+            type: 'vec2',
+            rawType: 'vec2',
+            value: { x: 180, y: 180 },
+            keyframes: [],
+            keyed: false,
+          },
+        },
+        transform: createDefaultTransform({ x: centerX, y: centerY, z: 0 }),
+        effects: [],
+        effectIds: [],
+        edgeDecorations: [],
+      };
+      break;
+
+    case 'text':
+      layer = {
+        tag: 'text',
+        id: layerId,
+        label: 'Text',
+        startTime,
+        endTime,
+        fillType: 'color',
+        fillColor: staticKeyable(parseAmColor('#ffffffff')),
+        text: {
+          content: 'New Text',
+          fontSize: 24,
+          font: 'googlefonts?name=Montserrat&weight=700',
+          wrapWidth: Math.round(width * 0.8),
+          align: 'center',
+        },
+        shapeProperties: {},
+        transform: createDefaultTransform({ x: centerX, y: centerY, z: 0 }),
+        effects: [],
+        effectIds: [],
+        edgeDecorations: [],
+      };
+      break;
+
+    case 'nullobj':
+      layer = {
+        tag: 'nullobj',
+        id: layerId,
+        label: 'Null',
+        startTime,
+        endTime,
+        shapeProperties: {},
+        transform: createDefaultTransform({ x: centerX, y: centerY, z: 0 }),
+        effects: [],
+        effectIds: [],
+        edgeDecorations: [],
+      };
+      break;
+
+    case 'camera':
+      layer = {
+        tag: 'camera',
+        id: layerId,
+        label: 'Camera',
+        startTime,
+        endTime,
+        shapeProperties: {},
+        transform: createDefaultTransform({
+          x: centerX,
+          y: centerY,
+          z: -calcCameraZoom(project.scene, 60),
+        }),
+        camera: createDefaultCameraProperties(),
+        effects: [],
+        effectIds: [],
+        edgeDecorations: [],
+      };
+      break;
+  }
+
+  return {
+    project: {
+      ...project,
+      layers: [...project.layers, layer],
+    },
+    layerId,
+  };
+}
+
+/**
+ * Deep-clone a layer with a fresh unique ID and `" Copy"` label suffix,
+ * inserted directly above the original in XML z-order (`index + 1`).
+ */
+export function duplicateLayer(
+  project: AmProject,
+  layerId: string,
+): { project: AmProject; layerId: string } | null {
+  const idx = project.layers.findIndex((l) => l.id === layerId);
+  if (idx === -1) {
+    return null;
+  }
+  const original = project.layers[idx]!;
+  const newId = generateUniqueLayerId(project);
+  const cloned = structuredClone(original);
+  cloned.id = newId;
+  const baseLabel = original.label && original.label.length > 0 ? original.label : original.tag;
+  cloned.label = `${baseLabel} Copy`;
+
+  const nextLayers = [
+    ...project.layers.slice(0, idx + 1),
+    cloned,
+    ...project.layers.slice(idx + 1),
+  ];
+
+  return {
+    project: {
+      ...project,
+      layers: nextLayers,
+    },
+    layerId: newId,
+  };
+}
+
+/**
+ * Remove a layer by ID and clear `parent` references on any layers that pointed to it.
+ */
+export function deleteLayer(project: AmProject, layerId: string): AmProject {
+  const exists = project.layers.some((l) => l.id === layerId);
+  if (!exists) {
+    return project;
+  }
+  const nextLayers: AmLayer[] = [];
+  for (const layer of project.layers) {
+    if (layer.id === layerId) {
+      continue;
+    }
+    if (layer.parent === layerId) {
+      const { parent: _cleared, ...rest } = layer;
+      nextLayers.push(rest);
+    } else {
+      nextLayers.push(layer);
+    }
+  }
+  return {
+    ...project,
+    layers: nextLayers,
+  };
+}
+
+/**
+ * Reorder a layer in Alight Motion XML bottom-to-top stack order:
+ * index `length - 1` is top/front-most, index `0` is bottom/back-most.
+ * `'up'` moves toward top (`index + 1`), `'down'` moves toward bottom (`index - 1`).
+ */
+export function reorderLayer(
+  project: AmProject,
+  layerId: string,
+  direction: 'up' | 'down' | 'top' | 'bottom' | number,
+): AmProject {
+  const idx = project.layers.findIndex((l) => l.id === layerId);
+  if (idx === -1 || project.layers.length <= 1) {
+    return project;
+  }
+
+  const maxIdx = project.layers.length - 1;
+  let targetIdx: number;
+  if (direction === 'up') {
+    targetIdx = Math.min(maxIdx, idx + 1);
+  } else if (direction === 'down') {
+    targetIdx = Math.max(0, idx - 1);
+  } else if (direction === 'top') {
+    targetIdx = maxIdx;
+  } else if (direction === 'bottom') {
+    targetIdx = 0;
+  } else {
+    targetIdx = Number.isFinite(direction)
+      ? Math.max(0, Math.min(maxIdx, Math.trunc(direction)))
+      : idx;
+  }
+
+  if (targetIdx === idx) {
+    return project;
+  }
+
+  const nextLayers = [...project.layers];
+  const [moved] = nextLayers.splice(idx, 1);
+  if (!moved) {
+    return project;
+  }
+  nextLayers.splice(targetIdx, 0, moved);
+  return {
+    ...project,
+    layers: nextLayers,
+  };
+}
+
+/**
+ * Update metadata attributes on a layer (`label`, `hidden`, `locked`, `blending`,
+ * `clippingMask`, `parent`, `fillType`, `mediaFillMode`).
+ */
+export function updateLayerMeta(
+  project: AmProject,
+  layerId: string,
+  patch: Partial<
+    Pick<
+      AmLayer,
+      | 'label'
+      | 'hidden'
+      | 'locked'
+      | 'blending'
+      | 'clippingMask'
+      | 'parent'
+      | 'fillType'
+      | 'mediaFillMode'
+    >
+  >,
+): AmProject {
+  return mapLayerById(project, layerId, (layer) => {
+    const next: AmLayer = { ...layer };
+
+    if ('label' in patch) {
+      if (patch.label === undefined) delete next.label;
+      else next.label = patch.label;
+    }
+    if ('hidden' in patch) {
+      if (patch.hidden === undefined) delete next.hidden;
+      else next.hidden = patch.hidden;
+    }
+    if ('locked' in patch) {
+      if (patch.locked === undefined) delete next.locked;
+      else next.locked = patch.locked;
+    }
+    if ('blending' in patch) {
+      if (patch.blending === undefined) delete next.blending;
+      else next.blending = patch.blending;
+    }
+    if ('clippingMask' in patch) {
+      if (patch.clippingMask === undefined) delete next.clippingMask;
+      else next.clippingMask = patch.clippingMask;
+    }
+    if ('fillType' in patch) {
+      if (patch.fillType === undefined) delete next.fillType;
+      else next.fillType = patch.fillType;
+    }
+    if ('mediaFillMode' in patch) {
+      if (patch.mediaFillMode === undefined) delete next.mediaFillMode;
+      else next.mediaFillMode = patch.mediaFillMode;
+    }
+    if ('parent' in patch) {
+      if (patch.parent === undefined || patch.parent === '' || patch.parent === '0') {
+        delete next.parent;
+      } else if (!wouldCreateParentCycle(project.layers, layerId, patch.parent)) {
+        next.parent = patch.parent;
+      }
+    }
+
+    return next;
+  });
+}
+
+/**
+ * Update text properties (`content`, `fontSize`, `font`, `wrapWidth`, `align`) on a text layer.
+ */
+export function updateLayerText(
+  project: AmProject,
+  layerId: string,
+  patch: Partial<AmTextData>,
+): AmProject {
+  return mapLayerById(project, layerId, (layer) => {
+    if (!layer.text && layer.tag !== 'text') {
+      return layer;
+    }
+    const base: AmTextData = layer.text ?? {
+      content: '',
+      fontSize: 24,
+      font: '',
+      wrapWidth: Math.round(project.scene.width * 0.8),
+      align: 'left',
+    };
+    const nextText: AmTextData = { ...base };
+    if (patch.content !== undefined) nextText.content = patch.content;
+    if (patch.fontSize !== undefined) nextText.fontSize = patch.fontSize;
+    if (patch.font !== undefined) nextText.font = patch.font;
+    if (patch.wrapWidth !== undefined) nextText.wrapWidth = patch.wrapWidth;
+    if (patch.align !== undefined) nextText.align = patch.align;
+
+    return {
+      ...layer,
+      text: nextText,
+    };
+  });
+}
+
+/**
+ * Update a layer's `[startTime, endTime]` range (enforcing `endTime >= startTime + 16`).
+ * When `preserveKeyframesInSceneTime` is true, remaps all keyframe fractional times `t`
+ * via `t_new = (oldStart + t_old * oldDur - newStart) / newDur` so keyframes remain
+ * anchored to the exact same scene millisecond.
+ */
+export function updateLayerTiming(
+  project: AmProject,
+  layerId: string,
+  startTime: number,
+  endTime: number,
+  preserveKeyframesInSceneTime = false,
+): AmProject {
+  return mapLayerById(project, layerId, (layer) => {
+    const nextStart = normalizeZero(startTime);
+    const nextEnd = normalizeZero(Math.max(nextStart + MIN_LAYER_DURATION_MS, endTime));
+
+    let updated: AmLayer = {
+      ...layer,
+      startTime: nextStart,
+      endTime: nextEnd,
+    };
+
+    if (preserveKeyframesInSceneTime) {
+      updated = remapLayerKeyframes(updated, layer.startTime, layer.endTime, nextStart, nextEnd);
+    }
+
+    return updated;
+  });
+}
+
+/**
+ * Split a layer at `splitTimeMs` (requiring `startTime + 16 < splitTimeMs < endTime - 16`).
+ * Produces a left clip `[startTime, splitTimeMs]` and a right clip `[splitTimeMs, endTime]`
+ * inserted directly above it, remapping all keyframes across transform, fillColor, effects,
+ * edgeDecorations, stroke, shapeProperties, camera, gain, speedMap, and path contours so
+ * every animated property evaluates identically before and after the split.
+ */
+export function splitLayerAtTime(
+  project: AmProject,
+  layerId: string,
+  splitTimeMs: number,
+): { project: AmProject; secondLayerId: string } | null {
+  const idx = project.layers.findIndex((l) => l.id === layerId);
+  if (idx === -1) {
+    return null;
+  }
+
+  const original = project.layers[idx]!;
+  if (
+    !Number.isFinite(splitTimeMs) ||
+    !(
+      original.startTime + MIN_LAYER_DURATION_MS < splitTimeMs &&
+      splitTimeMs < original.endTime - MIN_LAYER_DURATION_MS
+    )
+  ) {
+    return null;
+  }
+
+  const splitT = normalizeZero(splitTimeMs);
+  const secondLayerId = generateUniqueLayerId(project);
+
+  const leftBase: AmLayer = {
+    ...original,
+    startTime: original.startTime,
+    endTime: splitT,
+  };
+  const leftClip = remapLayerKeyframes(
+    leftBase,
+    original.startTime,
+    original.endTime,
+    original.startTime,
+    splitT,
+  );
+
+  const rightClone = structuredClone(original);
+  rightClone.id = secondLayerId;
+  rightClone.startTime = splitT;
+  rightClone.endTime = original.endTime;
+  if (original.inTime !== undefined) {
+    rightClone.inTime =
+      original.inTime + (splitT - original.startTime) * (original.speed ?? 1);
+  }
+  const rightClip = remapLayerKeyframes(
+    rightClone,
+    original.startTime,
+    original.endTime,
+    splitT,
+    original.endTime,
+  );
+
+  const nextLayers = [
+    ...project.layers.slice(0, idx),
+    leftClip,
+    rightClip,
+    ...project.layers.slice(idx + 1),
+  ];
+
+  return {
+    project: {
+      ...project,
+      layers: nextLayers,
+    },
+    secondLayerId,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Keyframe & Property Helpers
+// ---------------------------------------------------------------------------
+
+/**
+ * Find the index of the keyframe closest to `t` within `epsilon` (default `1e-3`),
+ * or `-1` if no keyframe is within `epsilon`.
+ */
+export function findKeyframeIndexNear<T>(
+  keyframes: readonly AmKeyframe<T>[],
+  t: number,
+  epsilon = DEFAULT_KEYFRAME_EPSILON,
+): number {
+  let bestIdx = -1;
+  let bestDist = Infinity;
+  for (let i = 0; i < keyframes.length; i++) {
+    const kf = keyframes[i]!;
+    const dist = Math.abs(kf.t - t);
+    if (dist <= epsilon && dist < bestDist) {
+      bestDist = dist;
+      bestIdx = i;
+    }
+  }
+  return bestIdx;
+}
+
+/**
+ * Set a keyable's value at fractional time `t`:
+ * - If `!keyable.keyed`, updates static `value`.
+ * - If `keyable.keyed`, updates the matching keyframe near `t` (preserving its `t` and `easing`)
+ *   or inserts a new keyframe sorted ascending by `t`.
+ */
+export function setKeyableValueAtTime<T>(
+  keyable: AmKeyable<T>,
+  t: number,
+  value: T,
+  epsilon = DEFAULT_KEYFRAME_EPSILON,
+): AmKeyable<T> {
+  const clonedVal = cloneValue(value);
+
+  if (!keyable.keyed) {
+    return {
+      ...keyable,
+      value: clonedVal,
+    };
+  }
+
+  const existingIdx = findKeyframeIndexNear(keyable.keyframes, t, epsilon);
+  if (existingIdx !== -1) {
+    const nextKeyframes = keyable.keyframes.map((kf, i) => {
+      if (i !== existingIdx) return kf;
+      const { rawValue: _staleRaw, ...rest } = kf;
+      return {
+        ...rest,
+        value: clonedVal,
+      };
+    });
+    return {
+      ...keyable,
+      keyed: true,
+      value: nextKeyframes[0]!.value,
+      keyframes: nextKeyframes,
+    };
+  }
+
+  const nextKeyframes = [
+    ...keyable.keyframes,
+    { t: normalizeZero(t), value: clonedVal },
+  ].sort((a, b) => a.t - b.t);
+
+  return {
+    ...keyable,
+    keyed: true,
+    value: nextKeyframes[0]!.value,
+    keyframes: nextKeyframes,
+  };
+}
+
+/**
+ * Toggle a keyframe on `keyable` at fractional time `t`:
+ * - If not keyed: enables `keyed = true` and adds a keyframe at `t` with `evaluatedValue`.
+ * - If keyed and a keyframe near `t` exists: removes it; if 0 keyframes remain, sets
+ *   `keyed = false` and stores `value = evaluatedValue`.
+ * - If keyed and no keyframe near `t` exists: inserts a new keyframe at `t` sorted by `t`.
+ */
+export function toggleKeyableKeyframeAtTime<T>(
+  keyable: AmKeyable<T>,
+  t: number,
+  evaluatedValue: T,
+  epsilon = DEFAULT_KEYFRAME_EPSILON,
+): AmKeyable<T> {
+  const clonedVal = cloneValue(evaluatedValue);
+
+  if (!keyable.keyed) {
+    return {
+      ...keyable,
+      keyed: true,
+      value: clonedVal,
+      keyframes: [{ t: normalizeZero(t), value: clonedVal }],
+    };
+  }
+
+  const existingIdx = findKeyframeIndexNear(keyable.keyframes, t, epsilon);
+  if (existingIdx !== -1) {
+    const nextKeyframes = keyable.keyframes.filter((_, i) => i !== existingIdx);
+    if (nextKeyframes.length === 0) {
+      return {
+        ...keyable,
+        keyed: false,
+        value: clonedVal,
+        keyframes: [],
+      };
+    }
+    return {
+      ...keyable,
+      keyed: true,
+      value: nextKeyframes[0]!.value,
+      keyframes: nextKeyframes,
+    };
+  }
+
+  const nextKeyframes = [
+    ...keyable.keyframes,
+    { t: normalizeZero(t), value: clonedVal },
+  ].sort((a, b) => a.t - b.t);
+
+  return {
+    ...keyable,
+    keyed: true,
+    value: nextKeyframes[0]!.value,
+    keyframes: nextKeyframes,
+  };
+}
+
+/**
+ * Set or clear (`undefined` / empty string) the easing string on keyframe `kfIndex`.
+ */
+export function setKeyframeEasing<T>(
+  keyable: AmKeyable<T>,
+  kfIndex: number,
+  easing: string | undefined,
+): AmKeyable<T> {
+  if (kfIndex < 0 || kfIndex >= keyable.keyframes.length) {
+    return keyable;
+  }
+  const nextKeyframes = keyable.keyframes.map((kf, i) => {
+    if (i !== kfIndex) return kf;
+    if (easing === undefined || easing.length === 0) {
+      const { easing: _cleared, ...rest } = kf;
+      return rest;
+    }
+    return {
+      ...kf,
+      easing,
+    };
+  });
+  return {
+    ...keyable,
+    keyframes: nextKeyframes,
+  };
+}
+
+/**
+ * Delete keyframe at `kfIndex`. If no keyframes remain, reverts `keyed` to `false`
+ * and retains the removed keyframe's value as the static `value`.
+ */
+export function deleteKeyframeFromKeyable<T>(
+  keyable: AmKeyable<T>,
+  kfIndex: number,
+): AmKeyable<T> {
+  if (kfIndex < 0 || kfIndex >= keyable.keyframes.length) {
+    return keyable;
+  }
+  const removed = keyable.keyframes[kfIndex]!;
+  const nextKeyframes = keyable.keyframes.filter((_, i) => i !== kfIndex);
+  if (nextKeyframes.length === 0) {
+    return {
+      ...keyable,
+      keyed: false,
+      value: cloneValue(removed.value),
+      keyframes: [],
+    };
+  }
+  return {
+    ...keyable,
+    keyed: true,
+    value: nextKeyframes[0]!.value,
+    keyframes: nextKeyframes,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Transform & Fill Mutations
+// ---------------------------------------------------------------------------
+
+function mapTransformProp(
+  project: AmProject,
+  layerId: string,
+  prop: EditableTransformProp,
+  updater: (current: AmKeyable<Vec3 | Vec2 | number>) => AmKeyable<Vec3 | Vec2 | number>,
+  markExplicitLocation = false,
+): AmProject {
+  return mapLayerById(project, layerId, (layer) => {
+    const current = layer.transform[prop] as AmKeyable<Vec3 | Vec2 | number>;
+    const updated = updater(current);
+    if (updated === current && !(markExplicitLocation && prop === 'location' && !layer.transform.hasExplicitLocation)) {
+      return layer;
+    }
+    const nextTransform: AmTransform = {
+      ...layer.transform,
+      [prop]: updated,
+      ...(markExplicitLocation && prop === 'location' ? { hasExplicitLocation: true } : {}),
+    };
+    return {
+      ...layer,
+      transform: nextTransform,
+    };
+  });
+}
+
+export function updateTransformPropertyAtTime<P extends EditableTransformProp>(
+  project: AmProject,
+  layerId: string,
+  prop: P,
+  t: number,
+  value: EditableTransformValue<P>,
+): AmProject {
+  return mapTransformProp(
+    project,
+    layerId,
+    prop,
+    (current) => setKeyableValueAtTime(current, t, value),
+    true,
+  );
+}
+
+export function toggleTransformKeyframeAtTime<P extends EditableTransformProp>(
+  project: AmProject,
+  layerId: string,
+  prop: P,
+  t: number,
+  evaluatedValue: EditableTransformValue<P>,
+): AmProject {
+  return mapTransformProp(
+    project,
+    layerId,
+    prop,
+    (current) => toggleKeyableKeyframeAtTime(current, t, evaluatedValue),
+    true,
+  );
+}
+
+export function updateTransformEasing(
+  project: AmProject,
+  layerId: string,
+  prop: EditableTransformProp,
+  kfIndex: number,
+  easing: string | undefined,
+): AmProject {
+  return mapTransformProp(project, layerId, prop, (current) =>
+    setKeyframeEasing(current, kfIndex, easing),
+  );
+}
+
+export function deleteTransformKeyframe(
+  project: AmProject,
+  layerId: string,
+  prop: EditableTransformProp,
+  kfIndex: number,
+): AmProject {
+  return mapTransformProp(project, layerId, prop, (current) =>
+    deleteKeyframeFromKeyable(current, kfIndex),
+  );
+}
+
+export function updateFillColorAtTime(
+  project: AmProject,
+  layerId: string,
+  t: number,
+  color: SolidColor,
+): AmProject {
+  return mapLayerById(project, layerId, (layer) => {
+    const base = layer.fillColor ?? staticKeyable<SolidColor>({ ...SOLID_WHITE });
+    const nextFillColor = setKeyableValueAtTime(base, t, color);
+    return {
+      ...layer,
+      fillColor: nextFillColor,
+    };
+  });
+}
+
+export function toggleFillColorKeyframeAtTime(
+  project: AmProject,
+  layerId: string,
+  t: number,
+  evaluatedColor: SolidColor,
+): AmProject {
+  return mapLayerById(project, layerId, (layer) => {
+    const base = layer.fillColor ?? staticKeyable<SolidColor>(evaluatedColor);
+    const nextFillColor = toggleKeyableKeyframeAtTime(base, t, evaluatedColor);
+    return {
+      ...layer,
+      fillColor: nextFillColor,
+    };
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Effect Stack Mutations
+// ---------------------------------------------------------------------------
+
+/**
+ * Append a new effect to a layer, keeping both `effects` and `effectIds` synchronized.
+ */
+export function addEffectToLayer(
+  project: AmProject,
+  layerId: string,
+  effectId: string,
+  defaultProps?: AmProperty[],
+): AmProject {
+  return mapLayerById(project, layerId, (layer) => {
+    const propertyList = defaultProps ? defaultProps.map((p) => structuredClone(p)) : [];
+    const newEffect: AmEffect = {
+      id: effectId,
+      properties: rebuildEffectPropertiesMap(propertyList),
+      propertyList,
+    };
+    const nextEffects = [...layer.effects, newEffect];
+    return {
+      ...layer,
+      effects: nextEffects,
+      effectIds: syncEffectIds(nextEffects),
+    };
+  });
+}
+
+/**
+ * Remove an effect by index from a layer, keeping `effects` and `effectIds` synchronized.
+ */
+export function removeEffectFromLayer(
+  project: AmProject,
+  layerId: string,
+  effectIndex: number,
+): AmProject {
+  return mapLayerById(project, layerId, (layer) => {
+    if (effectIndex < 0 || effectIndex >= layer.effects.length) {
+      return layer;
+    }
+    const nextEffects = layer.effects.filter((_, i) => i !== effectIndex);
+    return {
+      ...layer,
+      effects: nextEffects,
+      effectIds: syncEffectIds(nextEffects),
+    };
+  });
+}
+
+/**
+ * Toggle the `hidden` flag on an effect at `effectIndex`.
+ */
+export function toggleEffectHidden(
+  project: AmProject,
+  layerId: string,
+  effectIndex: number,
+): AmProject {
+  return mapLayerById(project, layerId, (layer) => {
+    if (effectIndex < 0 || effectIndex >= layer.effects.length) {
+      return layer;
+    }
+    const nextEffects = layer.effects.map((eff, i) =>
+      i === effectIndex ? { ...eff, hidden: !eff.hidden } : eff,
+    );
+    return {
+      ...layer,
+      effects: nextEffects,
+    };
+  });
+}
+
+/**
+ * Reorder an effect within a layer's effect stack, keeping `effectIds` synchronized.
+ */
+export function reorderEffectOnLayer(
+  project: AmProject,
+  layerId: string,
+  fromIndex: number,
+  toIndex: number,
+): AmProject {
+  return mapLayerById(project, layerId, (layer) => {
+    if (
+      layer.effects.length <= 1 ||
+      fromIndex < 0 ||
+      fromIndex >= layer.effects.length ||
+      !Number.isFinite(toIndex)
+    ) {
+      return layer;
+    }
+    const clampedTo = Math.max(0, Math.min(layer.effects.length - 1, Math.trunc(toIndex)));
+    if (clampedTo === fromIndex) {
+      return layer;
+    }
+    const nextEffects = [...layer.effects];
+    const [moved] = nextEffects.splice(fromIndex, 1);
+    if (!moved) {
+      return layer;
+    }
+    nextEffects.splice(clampedTo, 0, moved);
+    return {
+      ...layer,
+      effects: nextEffects,
+      effectIds: syncEffectIds(nextEffects),
+    };
+  });
+}
+
+function mapEffectAtIndex(
+  project: AmProject,
+  layerId: string,
+  effectIndex: number,
+  updater: (effect: AmEffect) => AmEffect,
+): AmProject {
+  return mapLayerById(project, layerId, (layer) => {
+    if (effectIndex < 0 || effectIndex >= layer.effects.length) {
+      return layer;
+    }
+    const original = layer.effects[effectIndex]!;
+    const updated = updater(original);
+    if (updated === original) {
+      return layer;
+    }
+    const nextEffects = [...layer.effects];
+    nextEffects[effectIndex] = updated;
+    return {
+      ...layer,
+      effects: nextEffects,
+    };
+  });
+}
+
+/**
+ * Update an effect property's value at fractional time `t`.
+ * Creates the property entry on the effect if it was not yet explicitly stored in XML.
+ */
+export function updateEffectPropertyAtTime(
+  project: AmProject,
+  layerId: string,
+  effectIndex: number,
+  propName: string,
+  rawType: string,
+  t: number,
+  value: AmPropertyValue,
+): AmProject {
+  return mapEffectAtIndex(project, layerId, effectIndex, (effect) => {
+    const baseList = getNormalizedPropertyList(effect);
+    const existingIdx = baseList.findIndex((p) => p.name === propName);
+
+    let nextList: AmProperty[];
+    if (existingIdx === -1) {
+      const created: AmProperty = {
+        name: propName,
+        type: normalizePropertyType(rawType),
+        rawType,
+        value: cloneValue(value),
+        keyframes: [],
+        keyed: false,
+      };
+      nextList = [...baseList, created];
+    } else {
+      const existing = baseList[existingIdx]!;
+      const nextKeyable = setKeyableValueAtTime(propToKeyable(existing), t, value);
+      const updatedProp = applyKeyableToProp(
+        {
+          ...existing,
+          rawType: existing.rawType || rawType,
+        },
+        nextKeyable,
+      );
+      nextList = baseList.map((p, i) => (i === existingIdx ? updatedProp : p));
+    }
+
+    return {
+      ...effect,
+      propertyList: nextList,
+      properties: rebuildEffectPropertiesMap(nextList),
+    };
+  });
+}
+
+/**
+ * Toggle a keyframe on an effect property at fractional time `t`.
+ * Creates the property entry on the effect if it was not yet explicitly stored in XML.
+ */
+export function toggleEffectPropertyKeyframeAtTime(
+  project: AmProject,
+  layerId: string,
+  effectIndex: number,
+  propName: string,
+  rawType: string,
+  t: number,
+  evaluatedValue: AmPropertyValue,
+): AmProject {
+  return mapEffectAtIndex(project, layerId, effectIndex, (effect) => {
+    const baseList = getNormalizedPropertyList(effect);
+    const existingIdx = baseList.findIndex((p) => p.name === propName);
+
+    let nextList: AmProperty[];
+    if (existingIdx === -1) {
+      const baseProp: AmProperty = {
+        name: propName,
+        type: normalizePropertyType(rawType),
+        rawType,
+        value: cloneValue(evaluatedValue),
+        keyframes: [],
+        keyed: false,
+      };
+      const toggled = toggleKeyableKeyframeAtTime(
+        propToKeyable(baseProp),
+        t,
+        evaluatedValue,
+      );
+      nextList = [...baseList, applyKeyableToProp(baseProp, toggled)];
+    } else {
+      const existing = baseList[existingIdx]!;
+      const toggled = toggleKeyableKeyframeAtTime(
+        propToKeyable(existing),
+        t,
+        evaluatedValue,
+      );
+      const updatedProp = applyKeyableToProp(
+        {
+          ...existing,
+          rawType: existing.rawType || rawType,
+        },
+        toggled,
+      );
+      nextList = baseList.map((p, i) => (i === existingIdx ? updatedProp : p));
+    }
+
+    return {
+      ...effect,
+      propertyList: nextList,
+      properties: rebuildEffectPropertiesMap(nextList),
+    };
+  });
+}
+
+/**
+ * Update or clear the easing string on an effect property's keyframe.
+ */
+export function updateEffectPropertyEasing(
+  project: AmProject,
+  layerId: string,
+  effectIndex: number,
+  propName: string,
+  kfIndex: number,
+  easing: string | undefined,
+): AmProject {
+  return mapEffectAtIndex(project, layerId, effectIndex, (effect) => {
+    const baseList = getNormalizedPropertyList(effect);
+    const existingIdx = baseList.findIndex((p) => p.name === propName);
+    if (existingIdx === -1) {
+      return effect;
+    }
+    const existing = baseList[existingIdx]!;
+    const currentKeyable = propToKeyable(existing);
+    const nextKeyable = setKeyframeEasing(currentKeyable, kfIndex, easing);
+    if (nextKeyable === currentKeyable) {
+      return effect;
+    }
+    const updatedProp = applyKeyableToProp(existing, nextKeyable);
+    const nextList = baseList.map((p, i) => (i === existingIdx ? updatedProp : p));
+    return {
+      ...effect,
+      propertyList: nextList,
+      properties: rebuildEffectPropertiesMap(nextList),
+    };
+  });
+}
+
+/**
+ * Delete a keyframe from an effect property by keyframe index.
+ */
+export function deleteEffectPropertyKeyframe(
+  project: AmProject,
+  layerId: string,
+  effectIndex: number,
+  propName: string,
+  kfIndex: number,
+): AmProject {
+  return mapEffectAtIndex(project, layerId, effectIndex, (effect) => {
+    const baseList = getNormalizedPropertyList(effect);
+    const existingIdx = baseList.findIndex((p) => p.name === propName);
+    if (existingIdx === -1) {
+      return effect;
+    }
+    const existing = baseList[existingIdx]!;
+    const currentKeyable = propToKeyable(existing);
+    const nextKeyable = deleteKeyframeFromKeyable(currentKeyable, kfIndex);
+    if (nextKeyable === currentKeyable) {
+      return effect;
+    }
+    const updatedProp = applyKeyableToProp(existing, nextKeyable);
+    const nextList = baseList.map((p, i) => (i === existingIdx ? updatedProp : p));
+    return {
+      ...effect,
+      propertyList: nextList,
+      properties: rebuildEffectPropertiesMap(nextList),
+    };
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Scene Settings & Bookmarks
+// ---------------------------------------------------------------------------
+
+/**
+ * Patch scene metadata, automatically keeping `fphs = Math.round(fps * 100)`
+ * and `bgcolorRgba = parseAmColor(bgcolor)` synchronized.
+ */
+export function updateSceneSettings(
+  project: AmProject,
+  patch: Partial<Pick<AmSceneMeta, 'title' | 'width' | 'height' | 'fps' | 'totalTime' | 'bgcolor'>>,
+): AmProject {
+  const nextScene: AmSceneMeta = { ...project.scene };
+
+  if (patch.title !== undefined) {
+    nextScene.title = patch.title;
+  }
+  if (patch.width !== undefined && Number.isFinite(patch.width) && patch.width > 0) {
+    nextScene.width = Math.round(patch.width);
+  }
+  if (patch.height !== undefined && Number.isFinite(patch.height) && patch.height > 0) {
+    nextScene.height = Math.round(patch.height);
+  }
+  if (patch.fps !== undefined && Number.isFinite(patch.fps) && patch.fps > 0) {
+    nextScene.fps = patch.fps;
+    nextScene.fphs = Math.round(patch.fps * 100);
+  }
+  if (patch.totalTime !== undefined && Number.isFinite(patch.totalTime) && patch.totalTime >= 0) {
+    nextScene.totalTime = Math.round(patch.totalTime);
+  }
+  if (patch.bgcolor !== undefined) {
+    nextScene.bgcolor = patch.bgcolor;
+    nextScene.bgcolorRgba = parseAmColor(patch.bgcolor, nextScene.bgcolorRgba);
+  }
+
+  return {
+    ...project,
+    scene: nextScene,
+  };
+}
+
+/**
+ * Toggle a timeline bookmark at `timeMs`. If an existing bookmark is within
+ * `toleranceMs` (default `80`), removes the closest matching bookmark; otherwise
+ * inserts `timeMs`. Always keeps `bookmarks` sorted ascending.
+ */
+export function toggleBookmark(
+  project: AmProject,
+  timeMs: number,
+  toleranceMs = 80,
+): AmProject {
+  const safeTime = Number.isFinite(timeMs) ? Math.max(0, Math.round(timeMs)) : 0;
+  const tol = Math.max(0, toleranceMs);
+
+  let bestIdx = -1;
+  let bestDist = Infinity;
+  for (let i = 0; i < project.bookmarks.length; i++) {
+    const bm = project.bookmarks[i]!;
+    const dist = Math.abs(bm - safeTime);
+    if (dist <= tol && dist < bestDist) {
+      bestDist = dist;
+      bestIdx = i;
+    }
+  }
+
+  const nextBookmarks =
+    bestIdx !== -1
+      ? project.bookmarks.filter((_, i) => i !== bestIdx).sort((a, b) => a - b)
+      : [...project.bookmarks, safeTime].sort((a, b) => a - b);
+
+  return {
+    ...project,
+    bookmarks: nextBookmarks,
+  };
+}

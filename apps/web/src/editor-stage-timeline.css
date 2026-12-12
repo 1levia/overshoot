@@ -1,0 +1,576 @@
+/* ==========================================================
+   Web Motion — Viewport Transform Gizmo & NLE Timeline Edit UI
+   ========================================================== */
+
+/* --- Viewport Gizmo Toggle Button --- */
+.wm-gizmo-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid var(--border-hairline);
+  background: rgba(11, 14, 20, 0.72);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease, box-shadow 120ms ease;
+}
+
+.wm-gizmo-toggle-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.wm-gizmo-toggle-btn.is-active {
+  background: var(--accent-dim);
+  border-color: rgba(20, 216, 163, 0.45);
+  color: var(--accent);
+  box-shadow: 0 0 10px rgba(20, 216, 163, 0.14);
+}
+
+.wm-gizmo-toggle-glyph {
+  font-size: 12.5px;
+  line-height: 1;
+}
+
+/* --- Canvas Wrapper + Pixel-Aligned SVG Gizmo Overlay --- */
+.wm-canvas-stage-wrap {
+  position: relative;
+  flex-shrink: 0;
+  overflow: visible;
+}
+
+.wm-canvas-stage-wrap > .wm-canvas-shell {
+  width: 100%;
+  height: 100%;
+}
+
+.wm-gizmo-svg {
+  position: absolute;
+  top: 1px;
+  left: 1px;
+  width: calc(100% - 2px);
+  height: calc(100% - 2px);
+  overflow: visible;
+  z-index: 6;
+  pointer-events: none;
+  user-select: none;
+  touch-action: none;
+}
+
+.wm-gizmo-svg.is-pickable {
+  pointer-events: auto;
+}
+
+.wm-gizmo-bg-hit {
+  fill: transparent;
+  pointer-events: auto;
+}
+
+.wm-gizmo-body-hit {
+  fill: rgba(20, 216, 163, 0.025);
+  pointer-events: auto;
+  transition: fill 110ms ease;
+}
+
+.wm-gizmo-body-hit.is-editable {
+  cursor: move;
+}
+
+.wm-gizmo-body-hit.is-editable:hover {
+  fill: rgba(20, 216, 163, 0.07);
+}
+
+.wm-gizmo-body-hit.is-dragging {
+  cursor: grabbing;
+  fill: rgba(56, 189, 248, 0.085);
+}
+
+.wm-gizmo-outline-shadow {
+  fill: none;
+  stroke: rgba(5, 9, 16, 0.78);
+  stroke-linejoin: miter;
+  pointer-events: none;
+}
+
+.wm-gizmo-outline {
+  fill: none;
+  stroke: #14d8a3;
+  stroke-linejoin: miter;
+  pointer-events: none;
+}
+
+.wm-gizmo-outline.is-active-drag {
+  stroke: #38bdf8;
+}
+
+.wm-gizmo-null-diag {
+  fill: none;
+  stroke: rgba(20, 216, 163, 0.52);
+  pointer-events: none;
+}
+
+.wm-gizmo-stem-shadow {
+  stroke: rgba(5, 9, 16, 0.78);
+  stroke-linecap: round;
+  pointer-events: none;
+}
+
+.wm-gizmo-stem {
+  stroke: #38bdf8;
+  stroke-linecap: round;
+  pointer-events: none;
+}
+
+.wm-gizmo-handle-group {
+  pointer-events: auto;
+}
+
+.wm-gizmo-handle-hit {
+  fill: transparent;
+}
+
+.wm-gizmo-corner-visual {
+  fill: #0c121d;
+  stroke: #14d8a3;
+  transition: fill 90ms ease, stroke 90ms ease;
+  pointer-events: none;
+}
+
+.wm-gizmo-handle-group:hover .wm-gizmo-corner-visual,
+.wm-gizmo-handle-group.is-active .wm-gizmo-corner-visual {
+  fill: #14d8a3;
+  stroke: #f8fafc;
+}
+
+.wm-gizmo-rot-group {
+  pointer-events: auto;
+  cursor: grab;
+}
+
+.wm-gizmo-rot-group.is-active {
+  cursor: grabbing;
+}
+
+.wm-gizmo-rot-visual {
+  fill: #0c121d;
+  stroke: #38bdf8;
+  transition: fill 90ms ease, stroke 90ms ease;
+  pointer-events: none;
+}
+
+.wm-gizmo-rot-dot {
+  fill: #38bdf8;
+  pointer-events: none;
+}
+
+.wm-gizmo-rot-group:hover .wm-gizmo-rot-visual,
+.wm-gizmo-rot-group.is-active .wm-gizmo-rot-visual {
+  fill: #38bdf8;
+  stroke: #f8fafc;
+}
+
+.wm-gizmo-rot-group:hover .wm-gizmo-rot-dot,
+.wm-gizmo-rot-group.is-active .wm-gizmo-rot-dot {
+  fill: #05131d;
+}
+
+.wm-gizmo-pivot-shadow {
+  fill: none;
+  stroke: rgba(5, 9, 16, 0.85);
+  pointer-events: none;
+}
+
+.wm-gizmo-pivot-ring {
+  fill: rgba(56, 189, 248, 0.16);
+  stroke: #38bdf8;
+  pointer-events: none;
+}
+
+.wm-gizmo-pivot-cross {
+  stroke: #38bdf8;
+  stroke-linecap: round;
+  pointer-events: none;
+}
+
+.wm-gizmo-guide-line {
+  fill: none;
+  stroke-linecap: round;
+  pointer-events: none;
+}
+
+.wm-gizmo-guide-line.is-axis-x {
+  stroke: rgba(20, 216, 163, 0.72);
+}
+
+.wm-gizmo-guide-line.is-axis-y {
+  stroke: rgba(56, 189, 248, 0.72);
+}
+
+.wm-gizmo-guide-line.is-rot-ray {
+  stroke: rgba(56, 189, 248, 0.6);
+}
+
+/* Floating Live Transform Readout Pill */
+.wm-gizmo-readout {
+  position: absolute;
+  transform: translate(-50%, -100%);
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 9px;
+  border-radius: 6px;
+  background: rgba(10, 14, 22, 0.92);
+  backdrop-filter: blur(8px);
+  border: 1px solid rgba(20, 216, 163, 0.48);
+  box-shadow:
+    0 8px 24px rgba(0, 0, 0, 0.62),
+    0 0 0 1px rgba(0, 0, 0, 0.45);
+  color: #eef2f7;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  pointer-events: none;
+  z-index: 12;
+}
+
+.wm-gizmo-readout-tag {
+  color: var(--accent);
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.wm-gizmo-readout-hint {
+  color: var(--cyan);
+  font-size: 10px;
+  font-weight: 600;
+  padding-left: 5px;
+  border-left: 1px solid rgba(255, 255, 255, 0.14);
+}
+
+/* ==========================================================
+   Timeline NLE Edit Toolbar, Draggable Clips & Keyframe Diamonds
+   ========================================================== */
+
+.wm-tl-edit-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.wm-tl-tool-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 25px;
+  padding: 0 8px;
+  border-radius: 5px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  transition: background 110ms ease, border-color 110ms ease, color 110ms ease, transform 75ms ease;
+}
+
+.wm-tl-tool-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+}
+
+.wm-tl-tool-btn:active:not(:disabled) {
+  transform: translateY(0.5px);
+}
+
+.wm-tl-tool-btn:disabled {
+  opacity: 0.36;
+  cursor: not-allowed;
+}
+
+.wm-tl-tool-btn.is-accent {
+  background: var(--accent-dim);
+  border-color: rgba(20, 216, 163, 0.38);
+  color: var(--accent);
+}
+
+.wm-tl-tool-btn.is-accent:hover:not(:disabled) {
+  background: rgba(20, 216, 163, 0.25);
+  border-color: rgba(20, 216, 163, 0.65);
+}
+
+.wm-tl-tool-btn.is-mark-active {
+  background: rgba(250, 204, 21, 0.18);
+  border-color: rgba(250, 204, 21, 0.55);
+  color: #fde047;
+}
+
+.wm-tl-tool-btn.is-danger:hover:not(:disabled) {
+  background: var(--rose-dim);
+  border-color: rgba(244, 63, 94, 0.5);
+  color: #fda4af;
+}
+
+/* Add Layer Quick Popover */
+.wm-tl-add-popover {
+  position: fixed;
+  z-index: 80;
+  min-width: 148px;
+  padding: 5px;
+  border-radius: 8px;
+  background: rgba(16, 22, 34, 0.97);
+  backdrop-filter: blur(10px);
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.72);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.wm-tl-add-popover-head {
+  padding: 3px 7px 4px;
+  font-size: 9.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+}
+
+.wm-tl-add-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 5px 8px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 11.5px;
+  font-weight: 550;
+  text-align: left;
+  transition: background 100ms ease, color 100ms ease;
+}
+
+.wm-tl-add-option:hover {
+  background: var(--bg-hover);
+  color: #fff;
+}
+
+.wm-tl-add-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 2px;
+  flex-shrink: 0;
+}
+
+/* --- Enhanced Interactive Clip Bars --- */
+.wm-clip-bar {
+  overflow: visible;
+  padding: 0;
+}
+
+.wm-clip-bar.is-editable {
+  cursor: grab;
+}
+
+.wm-clip-bar.is-dragging {
+  cursor: grabbing;
+  z-index: 9;
+  filter: brightness(1.2);
+  border-color: #38bdf8;
+  box-shadow:
+    0 0 0 1.5px rgba(56, 189, 248, 0.72),
+    0 4px 14px rgba(0, 0, 0, 0.55);
+}
+
+.wm-clip-bar.is-locked {
+  cursor: default;
+}
+
+.wm-clip-content {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  padding: 0 7px;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  overflow: hidden;
+  border-radius: 3px;
+  pointer-events: none;
+}
+
+.wm-clip-lock-badge {
+  font-size: 9px;
+  opacity: 0.8;
+  flex-shrink: 0;
+}
+
+/* Left & Right Edge Trim Handles (6px hit zone) */
+.wm-clip-trim-handle {
+  position: absolute;
+  top: -1px;
+  bottom: -1px;
+  width: 6px;
+  cursor: ew-resize;
+  z-index: 5;
+  pointer-events: auto;
+  touch-action: none;
+}
+
+.wm-clip-trim-handle.is-left {
+  left: -1px;
+  border-radius: 4px 0 0 4px;
+}
+
+.wm-clip-trim-handle.is-right {
+  right: -1px;
+  border-radius: 0 4px 4px 0;
+}
+
+.wm-clip-trim-handle::after {
+  content: '';
+  position: absolute;
+  top: 3px;
+  bottom: 3px;
+  width: 2px;
+  border-radius: 2px;
+  background: rgba(255, 255, 255, 0.45);
+  opacity: 0;
+  transition: opacity 110ms ease, background 110ms ease, box-shadow 110ms ease;
+}
+
+.wm-clip-trim-handle.is-left::after {
+  left: 1px;
+}
+
+.wm-clip-trim-handle.is-right::after {
+  right: 1px;
+}
+
+.wm-clip-bar:hover .wm-clip-trim-handle::after,
+.wm-clip-bar.is-selected .wm-clip-trim-handle::after {
+  opacity: 0.78;
+}
+
+.wm-clip-trim-handle:hover::after,
+.wm-clip-trim-handle.is-active::after {
+  opacity: 1;
+  background: #14d8a3;
+  box-shadow: 0 0 7px rgba(20, 216, 163, 0.9);
+}
+
+/* --- Keyframe Diamonds Inside Clip Bars --- */
+.wm-kf-diamond-btn {
+  position: absolute;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: 13px;
+  height: 13px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  display: grid;
+  place-items: center;
+  z-index: 7;
+  cursor: pointer;
+  pointer-events: auto;
+}
+
+.wm-kf-diamond {
+  width: 6.5px;
+  height: 6.5px;
+  transform: rotate(45deg);
+  border-radius: 1px;
+  background: #facc15;
+  border: 1px solid #090d14;
+  box-shadow: 0 0 5px rgba(250, 204, 21, 0.65);
+  transition: transform 95ms ease, background 95ms ease, box-shadow 95ms ease;
+}
+
+.wm-kf-diamond.is-effect {
+  background: #34d399;
+  box-shadow: 0 0 5px rgba(52, 211, 153, 0.65);
+}
+
+.wm-kf-diamond.is-at-playhead {
+  background: #38bdf8;
+  border-color: #f8fafc;
+  transform: rotate(45deg) scale(1.22);
+  box-shadow: 0 0 8px rgba(56, 189, 248, 0.95);
+}
+
+.wm-kf-diamond-btn:hover .wm-kf-diamond {
+  transform: rotate(45deg) scale(1.36);
+  background: #fef08a;
+  border-color: #090d14;
+  box-shadow: 0 0 9px rgba(250, 204, 21, 0.95);
+}
+
+.wm-kf-diamond-btn:hover .wm-kf-diamond.is-effect {
+  background: #6ee7b7;
+  box-shadow: 0 0 9px rgba(52, 211, 153, 0.95);
+}
+
+/* --- Timeline Snap Guide & Live Drag Timing Pill --- */
+.wm-snap-guide {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 1.5px;
+  background: #38bdf8;
+  box-shadow: 0 0 9px rgba(56, 189, 248, 0.9);
+  z-index: 15;
+  transform: translateX(-0.75px);
+  pointer-events: none;
+}
+
+.wm-tl-drag-readout {
+  position: fixed;
+  z-index: 75;
+  transform: translate(-50%, -100%);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border-radius: 5px;
+  background: rgba(10, 14, 22, 0.94);
+  backdrop-filter: blur(8px);
+  border: 1px solid rgba(56, 189, 248, 0.5);
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.65);
+  color: #eef2f7;
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.wm-tl-drag-snap-pill {
+  padding: 1px 4px;
+  border-radius: 3px;
+  background: rgba(56, 189, 248, 0.22);
+  color: #7dd3fc;
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+}
+
+@media (max-width: 1180px) {
+  .wm-timecode-extra {
+    display: none;
+  }
+  .wm-tl-tool-btn {
+    padding: 0 6px;
+    font-size: 10.5px;
+  }
+}

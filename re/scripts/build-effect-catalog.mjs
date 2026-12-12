@@ -40,7 +40,7 @@ function resolveStr(val) {
   const s = String(val);
   const m = s.match(/^@(?:am:)?string\/(.+)$/);
   if (m && stringMap.has(m[1])) {
-    return stringMap.get(m[1]);
+    return stringMap.get(m[1]).replace(/\\(['"])/g, '$1').replace(/\\n/g, '\n');
   }
   return s;
 }

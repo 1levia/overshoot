@@ -356,6 +356,26 @@ export class WebGL2SceneRenderer implements AmSceneRenderer {
     }
   }
 
+  /**
+   * Lightweight in-place project update for live editing (drag/sliders/undo):
+   * preserves linked media assets, visibility overrides, and audio state while
+   * clearing stale static vector caches and resizing only if dimensions changed.
+   */
+  updateProject(project: AmProject): void {
+    const prev = this.project;
+    this.project = project;
+    this.shapeRasterizer.clearCache(this.gl);
+    this.textRasterizer.clearCache(this.gl);
+    this.mediaManager.registerProjectMedia(project.media);
+    if (
+      !prev ||
+      prev.scene.width !== project.scene.width ||
+      prev.scene.height !== project.scene.height
+    ) {
+      this.resize(project.scene.width, project.scene.height);
+    }
+  }
+
   setLayerVisibilityOverride(layerId: string, hidden: boolean | null): void {
     if (hidden === null) {
       this.visibilityOverrides.delete(layerId);

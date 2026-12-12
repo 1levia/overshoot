@@ -23,3 +23,5 @@ export {
 export * from './eval/camera.js';
 export * from './eval/repeat.js';
 export * from './eval/retime.js';
+export * from './editor/history.js';
+export * from './editor/projectMutations.js';

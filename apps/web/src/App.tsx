@@ -1,11 +1,43 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
 import {
+  EditorHistory,
+  SOLID_WHITE,
+  addEffectToLayer,
+  addLayer,
+  createBlankProject,
+  deleteEffectPropertyKeyframe,
+  deleteLayer,
+  deleteTransformKeyframe,
+  duplicateLayer,
+  layerFractionalTime,
+  parseAmColor,
   parseProject,
+  removeEffectFromLayer,
+  reorderEffectOnLayer,
+  reorderLayer,
   serializeProject,
+  splitLayerAtTime,
+  toggleBookmark,
+  toggleEffectHidden,
+  toggleEffectPropertyKeyframeAtTime,
+  toggleFillColorKeyframeAtTime,
+  toggleTransformKeyframeAtTime,
+  updateEffectPropertyAtTime,
+  updateEffectPropertyEasing,
+  updateFillColorAtTime,
+  updateLayerMeta,
+  updateLayerText,
+  updateLayerTiming,
+  updateSceneSettings,
+  updateTransformEasing,
+  updateTransformPropertyAtTime,
   type AmEffect,
   type AmKeyable,
   type AmLayer,
   type AmProject,
+  type AmProperty,
+  type AmPropertyType,
+  type AmPropertyValue,
   type AmTransform,
   type SolidColor,
 } from '@web-motion/am-core';
@@ -13,15 +45,91 @@ import {
   createRenderer,
   type AmSceneRenderer,
   type EffectCatalog,
+  type EffectCatalogEntry,
+  type EffectParamDef,
   type LayerRenderState,
   type MediaAssetEntry,
   type RenderStats,
 } from '@web-motion/am-render';
+import type {
+  CurveEditorTarget,
+  NewLayerPreset,
+  ProjectEditorActions,
+  SceneSettingsPatch,
+} from './editorTypes.js';
 import { ViewportStage } from './components/ViewportStage.js';
 import { TimelineBar } from './components/TimelineBar.js';
 import { LayerInspector } from './components/LayerInspector.js';
 import { MediaRelinkModal } from './components/MediaRelinkModal.js';
 import { ExportPanel } from './components/ExportPanel.js';
+import { CurveEditorModal } from './components/CurveEditorModal.js';
+import { AddEffectModal } from './components/AddEffectModal.js';
+import { SceneSettingsModal } from './components/SceneSettingsModal.js';
+
+function catalogParamToProperty(def: EffectParamDef): AmProperty | null {
+  if (def.kind === 'texture' || def.kind === 'tip' || def.kind === 'section' || !def.id) {
+    return null;
+  }
+  const raw = (def.default ?? def.value ?? '').trim();
+  let type: AmPropertyType = 'float';
+  let rawType = 'float';
+  let value: AmPropertyValue = 0;
+
+  if (def.kind === 'switch') {
+    type = 'bool';
+    rawType = 'bool';
+    value = raw === 'true' || raw === '1';
+  } else if (def.kind === 'selector') {
+    type = 'int';
+    rawType = 'int';
+    const n = Number(raw);
+    value = Number.isFinite(n) ? Math.round(n) : 0;
+  } else if (def.kind === 'color') {
+    type = 'color';
+    rawType = 'color';
+    value = parseAmColor(raw || '#ffffffff', SOLID_WHITE);
+  } else if (def.kind === 'point') {
+    type = 'vec2';
+    rawType = 'vec2';
+    const parts = raw.split(',').map((s) => Number(s.trim()));
+    value = {
+      x: Number.isFinite(parts[0]) ? parts[0]! : 0,
+      y: Number.isFinite(parts[1]) ? parts[1]! : 0,
+    };
+  } else if (def.kind === 'xyz' || def.kind === 'hue-disc') {
+    type = 'vec3';
+    rawType = 'vec3';
+    const parts = raw.split(',').map((s) => Number(s.trim()));
+    value = {
+      x: Number.isFinite(parts[0]) ? parts[0]! : 0,
+      y: Number.isFinite(parts[1]) ? parts[1]! : 0,
+      z: Number.isFinite(parts[2]) ? parts[2]! : 0,
+    };
+  } else if (def.kind === 'orient') {
+    type = 'quat';
+    rawType = 'quat';
+    const parts = raw.split(',').map((s) => Number(s.trim()));
+    value = {
+      x: Number.isFinite(parts[0]) ? parts[0]! : 0,
+      y: Number.isFinite(parts[1]) ? parts[1]! : 0,
+      z: Number.isFinite(parts[2]) ? parts[2]! : 0,
+      w: Number.isFinite(parts[3]) ? parts[3]! : 1,
+    };
+  } else {
+    const n = Number(raw);
+    value = Number.isFinite(n) ? n : 0;
+  }
+
+  return {
+    name: def.id,
+    type,
+    rawType,
+    value,
+    rawValue: raw || undefined,
+    keyframes: [],
+    keyed: false,
+  };
+}
 
 interface LocalAssetsStatus {
   hasCatalog: boolean;
@@ -170,12 +278,21 @@ export function App() {
 
   const [showMediaModal, setShowMediaModal] = useState<boolean>(false);
   const [showExportPanel, setShowExportPanel] = useState<boolean>(false);
+  const [showSceneSettings, setShowSceneSettings] = useState<boolean>(false);
+  const [addEffectLayerId, setAddEffectLayerId] = useState<string | null>(null);
+  const [curveTarget, setCurveTarget] = useState<CurveEditorTarget | null>(null);
+  const [hasEdits, setHasEdits] = useState<boolean>(false);
+  const [historyMeta, setHistoryMeta] = useState<{ canUndo: boolean; canRedo: boolean }>({
+    canUndo: false,
+    canRedo: false,
+  });
   const [loadingSample, setLoadingSample] = useState<boolean>(false);
   const [errorMessage, setErrorMessage] = useState<string>('');
   const [toastMessage, setToastMessage] = useState<string>('');
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const rendererRef = useRef<AmSceneRenderer | null>(null);
+  const historyRef = useRef<EditorHistory<AmProject> | null>(null);
   const xmlInputRef = useRef<HTMLInputElement | null>(null);
   const catalogInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -328,6 +445,9 @@ export function App() {
         currentTimeRef.current = 0;
         setHiddenOverrides({});
         setSelectedLayerId(parsed.layers[parsed.layers.length - 1]?.id ?? null);
+        historyRef.current = new EditorHistory<AmProject>(parsed, 120);
+        setHistoryMeta({ canUndo: false, canRedo: false });
+        setHasEdits(false);
         setProject(parsed);
         projectRef.current = parsed;
         setRawXml(xmlText);
@@ -693,10 +813,385 @@ export function App() {
     }
   }, []);
 
+  const syncHistoryMeta = useCallback(() => {
+    const h = historyRef.current;
+    setHistoryMeta({
+      canUndo: Boolean(h?.canUndo),
+      canRedo: Boolean(h?.canRedo),
+    });
+  }, []);
+
+  const applyEditedProject = useCallback(
+    (next: AmProject, recordHistory: boolean, txKey?: string) => {
+      if (recordHistory) {
+        if (!historyRef.current) {
+          historyRef.current = new EditorHistory<AmProject>(next, 120);
+        } else {
+          historyRef.current.push(next, txKey);
+        }
+        syncHistoryMeta();
+      }
+      setHasEdits(true);
+      setProject(next);
+      projectRef.current = next;
+
+      const renderer = rendererRef.current;
+      if (renderer) {
+        renderer.updateProject(next);
+        const clamped =
+          next.scene.totalTime > 0
+            ? Math.min(next.scene.totalTime, Math.max(0, currentTimeRef.current))
+            : 0;
+        if (clamped !== currentTimeRef.current) {
+          currentTimeRef.current = clamped;
+          setCurrentTimeMs(clamped);
+        }
+        const frameStats = renderer.renderFrame(clamped);
+        const states = renderer.getLayerStates(clamped);
+        renderer.syncAudio(clamped, isPlayingRef.current, playbackRateRef.current);
+        setStats(frameStats);
+        setLayerStates(states);
+      }
+    },
+    [syncHistoryMeta],
+  );
+
+  const commitProjectEdit = useCallback(
+    (next: AmProject, txKey?: string) => {
+      applyEditedProject(next, true, txKey);
+    },
+    [applyEditedProject],
+  );
+
+  const handleUndo = useCallback(() => {
+    const h = historyRef.current;
+    if (!h || !h.canUndo) return;
+    const prev = h.undo();
+    if (prev) {
+      syncHistoryMeta();
+      applyEditedProject(prev, false);
+      showToast('Undo');
+    }
+  }, [applyEditedProject, showToast, syncHistoryMeta]);
+
+  const handleRedo = useCallback(() => {
+    const h = historyRef.current;
+    if (!h || !h.canRedo) return;
+    const next = h.redo();
+    if (next) {
+      syncHistoryMeta();
+      applyEditedProject(next, false);
+      showToast('Redo');
+    }
+  }, [applyEditedProject, showToast, syncHistoryMeta]);
+
+  const handleCreateBlankProject = useCallback(() => {
+    const blank = createBlankProject({
+      title: 'Untitled Project',
+      width: 1080,
+      height: 1920,
+      fps: 60,
+      totalTime: 5000,
+      bgcolor: '#ff0b0e14',
+    });
+    const withStarter = addLayer(blank, 'text', 0);
+    const proj = updateLayerText(withStarter.project, withStarter.layerId, {
+      content: 'Web Motion',
+      fontSize: 36,
+    });
+    const renderer = rendererRef.current;
+
+    mediaFallbackMapRef.current.clear();
+    setIsPlaying(false);
+    setCurrentTimeMs(0);
+    currentTimeRef.current = 0;
+    setHiddenOverrides({});
+    setSelectedLayerId(withStarter.layerId);
+    historyRef.current = new EditorHistory<AmProject>(proj, 120);
+    setHistoryMeta({ canUndo: false, canRedo: false });
+    setHasEdits(true);
+    setProject(proj);
+    projectRef.current = proj;
+    setRawXml(null);
+    setFileName('untitled.xml');
+    setErrorMessage('');
+
+    if (renderer) {
+      if (catalog) renderer.setCatalog(catalog);
+      renderer.setProject(proj);
+      renderer.setCheckerboard(checkerboard);
+      renderer.setAudioMuted(muted);
+      const initialStats = renderer.renderFrame(0);
+      const initialStates = renderer.getLayerStates(0);
+      setStats(initialStats);
+      setLayerStates(initialStates);
+    }
+
+    syncMediaAssetsFromRenderer(proj);
+    showToast('Created blank 1080×1920 · 60fps project');
+  }, [catalog, checkerboard, muted, showToast, syncMediaAssetsFromRenderer]);
+
+  const editorActions = useMemo<ProjectEditorActions>(
+    () => ({
+      addLayer(preset: NewLayerPreset) {
+        const proj = projectRef.current;
+        if (!proj) return;
+        const { project: next, layerId } = addLayer(proj, preset, Math.round(currentTimeRef.current));
+        commitProjectEdit(next);
+        setSelectedLayerId(layerId);
+        showToast(`Added ${preset} layer`);
+      },
+      duplicateLayer(layerId: string) {
+        const proj = projectRef.current;
+        if (!proj) return;
+        const res = duplicateLayer(proj, layerId);
+        if (!res) return;
+        commitProjectEdit(res.project);
+        setSelectedLayerId(res.layerId);
+        showToast('Duplicated layer');
+      },
+      deleteLayer(layerId: string) {
+        const proj = projectRef.current;
+        if (!proj) return;
+        const next = deleteLayer(proj, layerId);
+        commitProjectEdit(next);
+        setSelectedLayerId((cur) =>
+          cur === layerId ? (next.layers[next.layers.length - 1]?.id ?? null) : cur,
+        );
+        showToast('Deleted layer');
+      },
+      reorderLayer(layerId: string, direction) {
+        const proj = projectRef.current;
+        if (!proj) return;
+        const next = reorderLayer(proj, layerId, direction);
+        commitProjectEdit(next);
+      },
+      updateLayerMeta(layerId, patch, txKey) {
+        const proj = projectRef.current;
+        if (!proj) return;
+        commitProjectEdit(updateLayerMeta(proj, layerId, patch), txKey);
+      },
+      updateLayerText(layerId, patch, txKey) {
+        const proj = projectRef.current;
+        if (!proj) return;
+        commitProjectEdit(updateLayerText(proj, layerId, patch), txKey);
+      },
+      updateLayerTiming(layerId, startTime, endTime, preserveKeyframesInSceneTime, txKey) {
+        const proj = projectRef.current;
+        if (!proj) return;
+        commitProjectEdit(
+          updateLayerTiming(proj, layerId, startTime, endTime, preserveKeyframesInSceneTime),
+          txKey,
+        );
+      },
+      splitLayerAtTime(layerId, splitTimeMs) {
+        const proj = projectRef.current;
+        if (!proj) return;
+        const res = splitLayerAtTime(proj, layerId, splitTimeMs);
+        if (!res) {
+          showToast('Move playhead strictly inside layer bounds to split');
+          return;
+        }
+        commitProjectEdit(res.project);
+        setSelectedLayerId(res.secondLayerId);
+        showToast(`Split layer at ${Math.round(splitTimeMs)} ms`);
+      },
+      updateTransformProp(layerId, prop, value, txKey) {
+        const proj = projectRef.current;
+        if (!proj) return;
+        const layer = proj.layers.find((l) => l.id === layerId);
+        if (!layer) return;
+        const t = layerFractionalTime(layer, currentTimeRef.current);
+        commitProjectEdit(updateTransformPropertyAtTime(proj, layerId, prop, t, value), txKey);
+      },
+      toggleTransformKeyframe(layerId, prop, evaluatedValue) {
+        const proj = projectRef.current;
+        if (!proj) return;
+        const layer = proj.layers.find((l) => l.id === layerId);
+        if (!layer) return;
+        const t = layerFractionalTime(layer, currentTimeRef.current);
+        commitProjectEdit(toggleTransformKeyframeAtTime(proj, layerId, prop, t, evaluatedValue));
+      },
+      updateFillColor(layerId, color, txKey) {
+        const proj = projectRef.current;
+        if (!proj) return;
+        const layer = proj.layers.find((l) => l.id === layerId);
+        if (!layer) return;
+        const t = layerFractionalTime(layer, currentTimeRef.current);
+        commitProjectEdit(updateFillColorAtTime(proj, layerId, t, color), txKey);
+      },
+      toggleFillColorKeyframe(layerId, evaluatedColor) {
+        const proj = projectRef.current;
+        if (!proj) return;
+        const layer = proj.layers.find((l) => l.id === layerId);
+        if (!layer) return;
+        const t = layerFractionalTime(layer, currentTimeRef.current);
+        commitProjectEdit(toggleFillColorKeyframeAtTime(proj, layerId, t, evaluatedColor));
+      },
+      openAddEffectModal(layerId) {
+        setAddEffectLayerId(layerId);
+      },
+      removeEffect(layerId, effectIndex) {
+        const proj = projectRef.current;
+        if (!proj) return;
+        commitProjectEdit(removeEffectFromLayer(proj, layerId, effectIndex));
+      },
+      toggleEffectHidden(layerId, effectIndex) {
+        const proj = projectRef.current;
+        if (!proj) return;
+        commitProjectEdit(toggleEffectHidden(proj, layerId, effectIndex));
+      },
+      reorderEffect(layerId, fromIndex, toIndex) {
+        const proj = projectRef.current;
+        if (!proj) return;
+        commitProjectEdit(reorderEffectOnLayer(proj, layerId, fromIndex, toIndex));
+      },
+      updateEffectParam(layerId, effectIndex, propName, rawType, value, txKey) {
+        const proj = projectRef.current;
+        if (!proj) return;
+        const layer = proj.layers.find((l) => l.id === layerId);
+        if (!layer) return;
+        const t = layerFractionalTime(layer, currentTimeRef.current);
+        commitProjectEdit(
+          updateEffectPropertyAtTime(proj, layerId, effectIndex, propName, rawType, t, value),
+          txKey,
+        );
+      },
+      toggleEffectParamKeyframe(layerId, effectIndex, propName, rawType, evaluatedValue) {
+        const proj = projectRef.current;
+        if (!proj) return;
+        const layer = proj.layers.find((l) => l.id === layerId);
+        if (!layer) return;
+        const t = layerFractionalTime(layer, currentTimeRef.current);
+        commitProjectEdit(
+          toggleEffectPropertyKeyframeAtTime(
+            proj,
+            layerId,
+            effectIndex,
+            propName,
+            rawType,
+            t,
+            evaluatedValue,
+          ),
+        );
+      },
+      openCurveEditor(target) {
+        setCurveTarget(target);
+      },
+      deleteKeyframe(layerId, targetKind, propName, kfIndex, effectIndex) {
+        const proj = projectRef.current;
+        if (!proj) return;
+        if (targetKind === 'transform') {
+          if (
+            propName === 'location' ||
+            propName === 'pivot' ||
+            propName === 'rotation' ||
+            propName === 'scale' ||
+            propName === 'skew' ||
+            propName === 'opacity'
+          ) {
+            commitProjectEdit(deleteTransformKeyframe(proj, layerId, propName, kfIndex));
+          }
+        } else if (effectIndex !== undefined) {
+          commitProjectEdit(
+            deleteEffectPropertyKeyframe(proj, layerId, effectIndex, propName, kfIndex),
+          );
+        }
+      },
+      toggleBookmarkAtTime(timeMs) {
+        const proj = projectRef.current;
+        if (!proj) return;
+        commitProjectEdit(toggleBookmark(proj, timeMs));
+      },
+      openSceneSettings() {
+        setShowSceneSettings(true);
+      },
+    }),
+    [commitProjectEdit, showToast],
+  );
+
+  const handleApplyCurveEasing = useCallback(
+    (easing: string) => {
+      const proj = projectRef.current;
+      const target = curveTarget;
+      if (!proj || !target) return;
+      if (target.targetKind === 'transform') {
+        const p = target.propName;
+        if (
+          p === 'location' ||
+          p === 'pivot' ||
+          p === 'rotation' ||
+          p === 'scale' ||
+          p === 'skew' ||
+          p === 'opacity'
+        ) {
+          commitProjectEdit(updateTransformEasing(proj, target.layerId, p, target.kfIndex, easing));
+        }
+      } else if (target.effectIndex !== undefined) {
+        commitProjectEdit(
+          updateEffectPropertyEasing(
+            proj,
+            target.layerId,
+            target.effectIndex,
+            target.propName,
+            target.kfIndex,
+            easing,
+          ),
+        );
+      }
+      setCurveTarget(null);
+      showToast(`Updated easing curve`);
+    },
+    [commitProjectEdit, curveTarget, showToast],
+  );
+
+  const handleSelectAddEffect = useCallback(
+    (entry: EffectCatalogEntry) => {
+      const proj = projectRef.current;
+      const layerId = addEffectLayerId;
+      if (!proj || !layerId) return;
+      const defaultProps = entry.params
+        .map(catalogParamToProperty)
+        .filter((p): p is AmProperty => p !== null);
+      commitProjectEdit(addEffectToLayer(proj, layerId, entry.id, defaultProps));
+      setAddEffectLayerId(null);
+      showToast(`Added "${entry.name || entry.id}"`);
+    },
+    [addEffectLayerId, commitProjectEdit, showToast],
+  );
+
+  const handleApplySceneSettings = useCallback(
+    (patch: SceneSettingsPatch) => {
+      const proj = projectRef.current;
+      if (!proj) return;
+      commitProjectEdit(updateSceneSettings(proj, patch));
+      setShowSceneSettings(false);
+      showToast('Updated scene settings');
+    },
+    [commitProjectEdit, showToast],
+  );
+
+  const selectedLayerState = useMemo(
+    () => (selectedLayerId ? layerStates.find((s) => s.id === selectedLayerId) ?? null : null),
+    [layerStates, selectedLayerId],
+  );
+
   // Global keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
+        if (curveTarget) {
+          setCurveTarget(null);
+          return;
+        }
+        if (addEffectLayerId) {
+          setAddEffectLayerId(null);
+          return;
+        }
+        if (showSceneSettings) {
+          setShowSceneSettings(false);
+          return;
+        }
         if (showMediaModal) {
           setShowMediaModal(false);
           return;
@@ -718,8 +1213,33 @@ export function App() {
         return;
       }
 
-      if (showMediaModal || showExportPanel || isRecordingRef.current) return;
+      if (
+        curveTarget ||
+        addEffectLayerId ||
+        showSceneSettings ||
+        showMediaModal ||
+        showExportPanel ||
+        isRecordingRef.current
+      ) {
+        return;
+      }
       if (!projectRef.current) return;
+
+      const mod = event.ctrlKey || event.metaKey;
+      if (mod && event.key.toLowerCase() === 'z') {
+        event.preventDefault();
+        if (event.shiftKey) {
+          handleRedo();
+        } else {
+          handleUndo();
+        }
+        return;
+      }
+      if (mod && event.key.toLowerCase() === 'y') {
+        event.preventDefault();
+        handleRedo();
+        return;
+      }
 
       if (event.code === 'Space') {
         event.preventDefault();
@@ -745,8 +1265,13 @@ export function App() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    curveTarget,
+    addEffectLayerId,
+    showSceneSettings,
     showMediaModal,
     showExportPanel,
+    handleUndo,
+    handleRedo,
     handleTogglePlay,
     handleStepFrame,
     handleJumpStart,
@@ -795,7 +1320,12 @@ export function App() {
           {project && (
             <>
               <div className="wm-divider" />
-              <div className="wm-project-crumb">
+              <button
+                type="button"
+                className="wm-project-crumb"
+                onClick={() => setShowSceneSettings(true)}
+                title="Click to edit Scene Settings (resolution, FPS, duration, background)"
+              >
                 <span
                   className="wm-project-title"
                   title={project.scene.title || fileName}
@@ -805,12 +1335,46 @@ export function App() {
                 <span className="wm-project-specs wm-mono">
                   {project.scene.width}×{project.scene.height} · {project.scene.fps}fps
                 </span>
-              </div>
+              </button>
             </>
           )}
         </div>
 
         <div className="wm-toolbar-right">
+          {project && (
+            <>
+              <button
+                type="button"
+                className="wm-btn"
+                disabled={!historyMeta.canUndo}
+                onClick={handleUndo}
+                title="Undo (Ctrl+Z)"
+                aria-label="Undo"
+              >
+                ↶
+              </button>
+              <button
+                type="button"
+                className="wm-btn"
+                disabled={!historyMeta.canRedo}
+                onClick={handleRedo}
+                title="Redo (Ctrl+Shift+Z)"
+                aria-label="Redo"
+              >
+                ↷
+              </button>
+            </>
+          )}
+
+          <button
+            type="button"
+            className="wm-btn"
+            onClick={handleCreateBlankProject}
+            title="Create a new blank Alight Motion project"
+          >
+            + New
+          </button>
+
           <button
             type="button"
             className="wm-btn wm-btn-primary"
@@ -900,6 +1464,10 @@ export function App() {
           hasLocalSample={localStatus.hasSample}
           sampleName={localStatus.sampleName}
           isRecording={isRecording}
+          selectedLayerId={selectedLayerId}
+          selectedLayerState={selectedLayerState}
+          editor={editorActions}
+          onSelectLayer={setSelectedLayerId}
           onToggleCheckerboard={handleToggleCheckerboard}
           onOpenXmlFile={handleOpenXmlFile}
           onDropMediaFiles={handleDropMediaFilesOnStage}
@@ -913,6 +1481,7 @@ export function App() {
           currentTimeMs={currentTimeMs}
           selectedLayerId={selectedLayerId}
           hiddenOverrides={hiddenOverrides}
+          editor={editorActions}
           onSelectLayer={setSelectedLayerId}
           onToggleVisibility={handleToggleLayerVisibility}
           onSeek={handleSeek}
@@ -929,6 +1498,7 @@ export function App() {
         muted={muted}
         selectedLayerId={selectedLayerId}
         hiddenOverrides={hiddenOverrides}
+        editor={editorActions}
         onSeek={handleSeek}
         onTogglePlay={handleTogglePlay}
         onStepFrame={handleStepFrame}
@@ -956,7 +1526,7 @@ export function App() {
       <ExportPanel
         open={showExportPanel}
         project={project}
-        rawXml={rawXml}
+        rawXml={hasEdits ? null : rawXml}
         fileName={fileName}
         canvasRef={canvasRef}
         rendererRef={rendererRef}
@@ -965,6 +1535,30 @@ export function App() {
         onRecordingChange={handleRecordingChange}
         onSeek={handleSeek}
         onSerializeXml={serializeProject}
+      />
+
+      {/* Easing & Cubic Bezier Curve Graph Editor */}
+      <CurveEditorModal
+        open={curveTarget !== null}
+        target={curveTarget}
+        onApply={handleApplyCurveEasing}
+        onClose={() => setCurveTarget(null)}
+      />
+
+      {/* Searchable 315-Effect Browser */}
+      <AddEffectModal
+        open={addEffectLayerId !== null}
+        catalog={catalog}
+        onSelectEffect={handleSelectAddEffect}
+        onClose={() => setAddEffectLayerId(null)}
+      />
+
+      {/* Scene Settings Modal */}
+      <SceneSettingsModal
+        open={showSceneSettings}
+        project={project}
+        onApply={handleApplySceneSettings}
+        onClose={() => setShowSceneSettings(false)}
       />
 
       {/* Floating Toasts / Errors */}

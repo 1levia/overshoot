@@ -149,6 +149,7 @@ export interface AmSceneRenderer {
   readonly gl: WebGL2RenderingContext;
   setCatalog(catalog: EffectCatalog): void;
   setProject(project: AmProject | null): void;
+  updateProject(project: AmProject): void;
   renderFrame(timeMs: number): RenderStats;
   renderFrameNumber(frame: number): RenderStats;
   setLayerVisibilityOverride(layerId: string, hidden: boolean | null): void;
