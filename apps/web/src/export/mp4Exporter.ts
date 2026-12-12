@@ -1,5 +1,6 @@
 import { timeFromFrameNumber, type AmProject } from '@web-motion/am-core';
 import { ArrayBufferTarget, Muxer } from 'mp4-muxer';
+import { patchMp4 } from './mp4QualityBypass.js';
 
 /**
  * Lightweight duck-typed renderer contract consumed by the offline MP4 exporter.
@@ -29,6 +30,8 @@ export interface Mp4ExportOptions {
   includeAudio?: boolean;
   /** Target AAC audio bitrate in bits/sec (defaults to `192_000`). */
   audioBitrate?: number;
+  /** Whether to apply TikTok quality compression bypass post-processing (defaults to `false`). */
+  tiktokQualityBypass?: boolean;
   /** Optional AbortSignal for cancelling an in-progress export. */
   signal?: AbortSignal;
   /** Optional callback receiving phase, frame count, percent, elapsed time, and ETA updates. */
@@ -36,7 +39,7 @@ export interface Mp4ExportOptions {
 }
 
 export interface Mp4ExportProgress {
-  phase: 'preparing' | 'video' | 'audio' | 'muxing' | 'done';
+  phase: 'preparing' | 'video' | 'audio' | 'muxing' | 'patching' | 'done';
   frame: number;
   totalFrames: number;
   percent: number;
@@ -55,6 +58,7 @@ export interface Mp4ExportResult {
   videoCodec: string;
   durationMs: number;
   elapsedMs: number;
+  tiktokQualityBypassApplied: boolean;
 }
 
 const DEFAULT_FPS = 60;
@@ -62,6 +66,7 @@ const DEFAULT_VIDEO_BITRATE = 8_000_000;
 const DEFAULT_AUDIO_BITRATE = 192_000;
 const DEFAULT_AUDIO_SAMPLE_RATE = 48_000;
 const AUDIO_CHUNK_FRAMES = 1024;
+const MIN_BYPASS_AUDIO_SAMPLES = AUDIO_CHUNK_FRAMES * 6;
 const MAX_VIDEO_QUEUE_SIZE = 6;
 const MAX_AUDIO_QUEUE_SIZE = 16;
 const UI_YIELD_FRAME_INTERVAL = 4;
@@ -133,6 +138,52 @@ function safeCloseEncoder(encoder: { state: CodecState; close(): void } | null):
   } catch {
     // Ignore close errors during cleanup
   }
+}
+
+function createSilentAudioBuffer(
+  totalTimeMs: number,
+  sampleRate = DEFAULT_AUDIO_SAMPLE_RATE,
+  minSamples = 0,
+): AudioBuffer {
+  const length = Math.max(
+    minSamples,
+    Math.ceil((Math.max(0, totalTimeMs) / 1000) * sampleRate),
+  );
+  const channels = [new Float32Array(length), new Float32Array(length)];
+  return {
+    sampleRate,
+    numberOfChannels: 2,
+    length,
+    duration: length / sampleRate,
+    getChannelData(channel: number): Float32Array {
+      const ch = channels[channel];
+      if (!ch) throw new RangeError(`Invalid channel index ${channel}`);
+      return ch;
+    },
+  } as unknown as AudioBuffer;
+}
+
+function padAudioBufferToMinSamples(buffer: AudioBuffer, minSamples: number): AudioBuffer {
+  if (buffer.length >= minSamples) {
+    return buffer;
+  }
+  const channels: Float32Array[] = [];
+  for (let ch = 0; ch < buffer.numberOfChannels; ch++) {
+    const padded = new Float32Array(minSamples);
+    padded.set(buffer.getChannelData(ch));
+    channels.push(padded);
+  }
+  return {
+    sampleRate: buffer.sampleRate,
+    numberOfChannels: buffer.numberOfChannels,
+    length: minSamples,
+    duration: minSamples / buffer.sampleRate,
+    getChannelData(channel: number): Float32Array {
+      const ch = channels[channel];
+      if (!ch) throw new RangeError(`Invalid channel index ${channel}`);
+      return ch;
+    },
+  } as unknown as AudioBuffer;
 }
 
 /**
@@ -324,7 +375,8 @@ export async function exportProjectToMp4(options: Mp4ExportOptions): Promise<Mp4
     options.videoBitrate > 0
       ? Math.round(options.videoBitrate)
       : DEFAULT_VIDEO_BITRATE;
-  const includeAudio = options.includeAudio !== false;
+  const tiktokQualityBypass = Boolean(options.tiktokQualityBypass);
+  const includeAudio = options.includeAudio !== false || tiktokQualityBypass;
   const audioBitrate =
     options.audioBitrate !== undefined &&
     Number.isFinite(options.audioBitrate) &&
@@ -420,21 +472,38 @@ export async function exportProjectToMp4(options: Mp4ExportOptions): Promise<Mp4
         abortPromise,
       ]);
       checkCancelledOrErrored();
+    }
 
-      if (audioBuffer && audioBuffer.length > 0 && audioBuffer.numberOfChannels > 0) {
-        const audioSampleRate = audioBuffer.sampleRate || DEFAULT_AUDIO_SAMPLE_RATE;
-        audioConfig = await Promise.race([
-          probeAacCodec(audioSampleRate, audioBuffer.numberOfChannels, audioBitrate),
-          abortPromise,
-        ]);
-        checkCancelledOrErrored();
+    if (tiktokQualityBypass) {
+      if (!audioBuffer || audioBuffer.length === 0 || audioBuffer.numberOfChannels === 0) {
+        audioBuffer = createSilentAudioBuffer(
+          totalTimeMs,
+          DEFAULT_AUDIO_SAMPLE_RATE,
+          MIN_BYPASS_AUDIO_SAMPLES,
+        );
+      } else if (audioBuffer.length < MIN_BYPASS_AUDIO_SAMPLES) {
+        audioBuffer = padAudioBufferToMinSamples(audioBuffer, MIN_BYPASS_AUDIO_SAMPLES);
+      }
+    }
 
-        if (!audioConfig) {
-          audioBuffer = null;
+    if (audioBuffer && audioBuffer.length > 0 && audioBuffer.numberOfChannels > 0) {
+      const audioSampleRate = audioBuffer.sampleRate || DEFAULT_AUDIO_SAMPLE_RATE;
+      audioConfig = await Promise.race([
+        probeAacCodec(audioSampleRate, audioBuffer.numberOfChannels, audioBitrate),
+        abortPromise,
+      ]);
+      checkCancelledOrErrored();
+
+      if (!audioConfig) {
+        if (tiktokQualityBypass) {
+          throw new Error(
+            'TikTok Quality Compress Bypass requires browser AAC audio encoding support (AudioEncoder mp4a.40.2), which is unavailable in this browser. Disable the bypass option to export video-only MP4.',
+          );
         }
-      } else {
         audioBuffer = null;
       }
+    } else {
+      audioBuffer = null;
     }
 
     const hasAudio = Boolean(audioBuffer && audioConfig);
@@ -443,7 +512,7 @@ export async function exportProjectToMp4(options: Mp4ExportOptions): Promise<Mp4
     const target = new ArrayBufferTarget();
     const muxer = new Muxer({
       target,
-      fastStart: 'in-memory',
+      fastStart: tiktokQualityBypass ? false : 'in-memory',
       firstTimestampBehavior: 'offset',
       video: {
         codec: 'avc',
@@ -704,7 +773,27 @@ export async function exportProjectToMp4(options: Mp4ExportOptions): Promise<Mp4
     });
 
     muxer.finalize();
-    const blob = new Blob([target.buffer], { type: 'video/mp4' });
+    let blob = new Blob([target.buffer], { type: 'video/mp4' });
+    let tiktokQualityBypassApplied = false;
+
+    if (tiktokQualityBypass) {
+      checkCancelledOrErrored();
+      reportProgress({
+        phase: 'patching',
+        frame: totalFrames,
+        totalFrames,
+        percent: 98,
+        elapsedMs: Math.max(0, Math.round(nowMs() - startWallMs)),
+        etaMs: null,
+        message: 'Applying TikTok Quality Compress Bypass…',
+      });
+
+      const patched = await Promise.race([patchMp4(blob), abortPromise]);
+      checkCancelledOrErrored();
+      blob = patched.blob;
+      tiktokQualityBypassApplied = true;
+    }
+
     const elapsedMs = Math.max(0, Math.round(nowMs() - startWallMs));
 
     reportProgress({
@@ -727,6 +816,7 @@ export async function exportProjectToMp4(options: Mp4ExportOptions): Promise<Mp4
       videoCodec: videoConfig.codec,
       durationMs: totalTimeMs,
       elapsedMs,
+      tiktokQualityBypassApplied,
     };
   } finally {
     if (signal && abortListener) {

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { timeFromFrameNumber, type AmProject } from '@web-motion/am-core';
+import { patchMp4 } from './mp4QualityBypass';
 import {
   computeScaledDimensions,
   exportProjectToMp4,
@@ -787,5 +788,127 @@ describe('exportProjectToMp4', () => {
     await expect(
       exportProjectToMp4({ project, canvas, renderer }),
     ).rejects.toThrow(/not supported/i);
+  });
+
+  it('applies TikTok Quality Compress Bypass with project audio, emits patching phase, and preserves credit metadata', async () => {
+    installMockWebCodecs();
+    const project = makeProject({ width: 720, height: 1280, fps: 30, fphs: 3000, totalTime: 300 });
+    const canvas = makeFakeCanvas(720, 1280);
+    // 14,400 samples @ 48kHz stereo => 15 chunks (> 4 audio samples)
+    const audioBuffer = makeFakeAudioBuffer(48_000, 2, 14_400);
+    const renderer: Mp4ExportRenderer = {
+      renderFrame: vi.fn(),
+      renderOfflineAudioMix: vi.fn(async () => audioBuffer),
+    };
+    const phases: Mp4ExportProgress['phase'][] = [];
+
+    const result = await exportProjectToMp4({
+      project,
+      canvas,
+      renderer,
+      includeAudio: true,
+      tiktokQualityBypass: true,
+      onProgress: (p) => phases.push(p.phase),
+    });
+
+    expect(result.hasAudio).toBe(true);
+    expect(result.tiktokQualityBypassApplied).toBe(true);
+    expect(phases).toContain('patching');
+    expect(phases[phases.length - 1]).toBe('done');
+
+    const bytes = new Uint8Array(await result.blob.arrayBuffer());
+    const boxes = listTopLevelMp4Boxes(bytes);
+    expect(boxes[0]).toBe('ftyp');
+    expect(boxes[boxes.length - 1]).toBe('moov');
+    expect(boxes).not.toContain('free');
+
+    // Re-running patchMp4 confirms tail AAC frames are already patched
+    const verify = await patchMp4(result.blob);
+    expect(verify.info.status).toBe('already-patched');
+    expect(verify.info.sampleRate).toBe(48_000);
+    expect(verify.info.channels).toBe(2);
+
+    // Locked credit comment metadata must remain intact
+    const text = new TextDecoder('latin1').decode(bytes);
+    expect(text).toContain('@7levia on tiktok');
+  });
+
+  it('auto-generates silent stereo AAC audio when TikTok Quality Compress Bypass is enabled on a video-only project', async () => {
+    const mock = installMockWebCodecs();
+    // Ultra-short 50ms project with no audio renderer method & includeAudio: false
+    const project = makeProject({ width: 720, height: 1280, fps: 30, fphs: 3000, totalTime: 50 });
+    const canvas = makeFakeCanvas(720, 1280);
+    const renderer: Mp4ExportRenderer = {
+      renderFrame: vi.fn(),
+    };
+
+    const result = await exportProjectToMp4({
+      project,
+      canvas,
+      renderer,
+      includeAudio: false,
+      tiktokQualityBypass: true,
+    });
+
+    expect(result.hasAudio).toBe(true);
+    expect(result.tiktokQualityBypassApplied).toBe(true);
+    // Must encode at least 5 AAC chunks so patchMp4 (> 4 samples requirement) always succeeds
+    expect(mock.audioDatas.length).toBeGreaterThan(4);
+    expect(mock.audioDatas.every((a) => a.sampleRate === 48_000 && a.numberOfChannels === 2)).toBe(
+      true,
+    );
+    expect(mock.audioDatas.every((a) => a.data.every((sample) => sample === 0))).toBe(true);
+
+    const verify = await patchMp4(result.blob);
+    expect(verify.info.status).toBe('already-patched');
+  });
+
+  it('pads ultra-short project audio with trailing silence so TikTok Quality Compress Bypass succeeds', async () => {
+    const mock = installMockWebCodecs();
+    const project = makeProject({ width: 720, height: 1280, fps: 30, fphs: 3000, totalTime: 50 });
+    const canvas = makeFakeCanvas(720, 1280);
+    // Only 2000 samples (~41ms, 2 chunks) — would fail patchMp4 without trailing silence padding
+    const shortAudio = makeFakeAudioBuffer(48_000, 2, 2000);
+    const renderer: Mp4ExportRenderer = {
+      renderFrame: vi.fn(),
+      renderOfflineAudioMix: vi.fn(async () => shortAudio),
+    };
+
+    const result = await exportProjectToMp4({
+      project,
+      canvas,
+      renderer,
+      includeAudio: true,
+      tiktokQualityBypass: true,
+    });
+
+    expect(result.hasAudio).toBe(true);
+    expect(result.tiktokQualityBypassApplied).toBe(true);
+    expect(mock.audioDatas.length).toBeGreaterThan(4);
+    // Original audio samples at start must be preserved intact
+    expect(mock.audioDatas[0]!.data[0]).toBeCloseTo(shortAudio.getChannelData(0)[0]!, 6);
+
+    const verify = await patchMp4(result.blob);
+    expect(verify.info.status).toBe('already-patched');
+  });
+
+  it('rejects cleanly when TikTok Quality Compress Bypass is enabled but browser lacks AAC AudioEncoder support', async () => {
+    installMockWebCodecs({
+      supportedAudioPredicate: () => false,
+    });
+    const project = makeProject({ width: 720, height: 1280, fps: 30, fphs: 3000, totalTime: 200 });
+    const canvas = makeFakeCanvas(720, 1280);
+    const renderer: Mp4ExportRenderer = {
+      renderFrame: vi.fn(),
+    };
+
+    await expect(
+      exportProjectToMp4({
+        project,
+        canvas,
+        renderer,
+        tiktokQualityBypass: true,
+      }),
+    ).rejects.toThrow(/AAC/i);
   });
 });
