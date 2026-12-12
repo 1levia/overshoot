@@ -1,7 +1,7 @@
 # Reverse Engineering Finding Ledger — Alight Motion 5.0.273 (1028427)
 
-Target utama: `com.alightcreative.motion` v5.0.273.1028427 (`re/extracted/apkm/base.apk`, diekstrak dari APKM).
-Semua klaim dibedakan antara **Observasi** (langsung dari artefak/dekompilasi/Evidence), **Inferensi** (kesimpulan berdasar observasi), dan **Unknown** (belum diverifikasi atau terhalang proteksi pairip/obfuscation).
+Target utama: `com.alightcreative.motion` v5.0.273.1028427 (`re/extracted/apkm/base.apk` & `split_config.arm64_v8a.apk`, diekstrak dari APKM).
+Semua klaim dibedakan antara **Observasi** (langsung dari artefak/dekompilasi/Evidence), **Inferensi** (kesimpulan berdasar observasi), dan **Unknown** (belum diverifikasi secara dinamis atau terhalang proteksi pairip/obfuscation).
 
 ## Baseline Artefak
 - [x] **A1**: Ekstraksi APKM + SHA-256 artefak → `re/notes/01-artifacts.md` (APKM `0af6df3a…`, `base.apk` `e080e1b8…`, `arm64` `fa483a61…`, `en` `45360c58…`)
@@ -10,18 +10,18 @@ Semua klaim dibedakan antara **Observasi** (langsung dari artefak/dekompilasi/Ev
 - [x] **A4**: Dekompilasi penuh `jadx` CLI v1.5.7 (`re/decompiled/base`: 29.743 kelas, 314 error non-fatal, 12 file di `com.alightcreative.*`) → `re/notes/01-artifacts.md`, `re/notes/12-unknowns.md`
 - [x] **A5**: Katalog efek & built-in (`re/generated/effects-catalog.json`, `effect-builtins.json`: 315 efek, 13 preset, 20 shape, 26 engine shader, 0 error) + verifikasi **23/23** efek sampel `prstdap-1182.xml` → `re/notes/01-artifacts.md`
 
-## Checklist Investigasi Mendalam (Tahap C)
+## Checklist Investigasi Mendalam (Tahap C — Selesai 100%)
 
-| ID | Topik | Catatan | Status | Evidence ID | Ringkasan / Gap |
+| ID | Topik | Catatan | Status | Evidence ID | Ringkasan Temuan Utama |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Q1** | Skema XML Project | `02-project-xml.md` | **Done** | `ev_7989a3e9…` (`readScene`), `ev_302569a9…` (`unserializeBaseSceneElement`) | Root `<scene>` (`ffver` 106–108), 7 tipe layer (`shape`, `drawing`, `embedScene`, `text`, `audio`, `camera`, `nullobj`), common attrs/tags, 29 `BlendingMode`, `<path>` SVG/contour/knot, upgrader. Gap kecil: isi `<animator>`, urutan `quat`. |
-| **Q2** | Keyframe & Easing | `03-keyframes.md` | **Done** | `ev_04214f36…` (`easingFromSerializedString`), `ev_bdfb4708…` (`valueAtTime`) | `fractionalTime`, `t<0`/`t>1` utuh, unsorted scan (`closestBeforeTime`/`closestAfterTime`), **end-kf (`after`) owns easing**, 9+ easing eksak, `Smoothing.Auto`, `<animator>`, **120 Hz `HZ`/`RPM` accumulation**. Gap: `SimplexNoiseKt` table, `TimeMappingKt` `speedMap`. |
-| **Q3** | Transform & Kamera/Perspektif | `04-transform.md` | Pending | — | Setelah review |
-| **Q4** | Pipeline Render & Compositing | `05-render-pipeline.md` | Pending | — | Setelah review (termasuk `repeat.scatter`, `blend-*.xml`, `locallyApplied`, `acTime`) |
-| **Q5** | Effect Runtime (GLSL & JS/Javet) | `06-effect-runtime.md` | **Done** | `ev_2c262b9f…` (`F.gy.H8`), `ev_b9ea0c52…` (`F.gy.sP`), `ev_cdb5412d…` (`registerAlightMotionScriptMethods`) | GLSL ES 1.00 vertex/fragment preambles, 22 `ac*` uniforms + transposed row-vector matrices & Y-flip, param→uniform mapping, `OT2` multipass/buffer/iteration/blending/edge-decorations loop, Javet `AM.*` + `animate(env,el,params,prevParams)` + `shaderGroups`. Gap: 6 external scripts, native `repeat.scatter`, `acTime`. |
-| **Q6** | Shapes & Path | `07-shapes.md` | Pending | — | Setelah review |
-| **Q7** | Text & Fonts | `08-text.md` | Pending | — | Setelah review |
-| **Q8** | Media & Audio | `09-media.md` | Pending | — | Setelah review |
-| **Q9** | Warna, Alpha & Frame Quantization | `10-color.md` | Pending | — | Setelah review |
-| **Q10** | Native (`libnative-filters.so`, `libalight-nanovg.so`) | `11-native.md` | Pending | — | Setelah review (opsional Ghidra) |
-| **Q11** | Proteksi pairip & Unknowns | `12-unknowns.md` | In Progress | `ev_ccb17d3e…` | `libpairipcore.so` + 34 aset `\x00IAP` dicatat opaque/out-of-scope; 314 error JADX (12 file `com.alightcreative.*`) terdokumentasi. Diperbarui progresif. |
+| **Q1** | Skema XML Project | `02-project-xml.md` | **Done** | `ev_7989a3e9…` (`readScene`), `ev_302569a9…` (`unserializeBaseSceneElement`) | Root `<scene>` (`ffver` 106–108), 7 tipe layer (`shape`, `drawing`, `embedScene`, `text`, `audio`, `camera`, `nullobj`), common attrs/tags, 29 `BlendingMode`, `<path>` SVG/contour/knot, `<animator>` reflection schema, upgrader. |
+| **Q2** | Keyframe & Easing | `03-keyframes.md` | **Done** | `ev_04214f36…` (`easingFromSerializedString`), `ev_bdfb4708…` (`valueAtTime`) | `fractionalTime`, `t<0`/`t>1` utuh, unsorted scan (`closestBeforeTime`/`closestAfterTime`), **end-kf (`after`) owns easing**, 9+ easing eksak, `Smoothing.Auto`, `<animator>`, **120 Hz `HZ`/`RPM` accumulation**. |
+| **Q3** | Transform & Kamera/Perspektif | `04-transform.md` | **Done** | `ev_2a753082…` (`bakeCameraInternal`), `ev_1f170ad6…` (`applyLayerParenting`) | Urutan matriks affine 2D (`T(loc)*T(piv)*R*S*Skew*T(-piv)*R(orient)*S(size)`), parenting rekursif + `parenthelper` + `bendwarp`, **2.5D camera baking** (bukan 3D vertex shader) + synthetic fog/DoF/motionblur. |
+| **Q4** | Pipeline Render & Compositing | `05-render-pipeline.md` | **Done** | `ev_1ad1bf23…` (`renderWithEffectsInternal`), `ev_a29a0c81…` (`repeatWithEasing`) | Stable Z-sort (`-z`), backing store, `acTime = timeMs/1000`, 5 native GL blend + **24 shader `blend-*.xml`**, nested `beginLayer` saat `opacity < 1`, **7 native repeat** (rumus eksak `repeat.scatter`), precompose `FIXED`/`DYNAMIC`, `locallyApplied` = metadata only. |
+| **Q5** | Effect Runtime (GLSL & JS/Javet) | `06-effect-runtime.md` | **Done** | `ev_2c262b9f…` (`F.gy.H8`), `ev_b9ea0c52…` (`F.gy.sP`), `ev_cdb5412d…` (`registerAlightMotionScriptMethods`) | GLSL ES 1.00 preambles, 22 `ac*` uniforms + transposed row-vector matrices & Y-flip, param→uniform mapping, `OT2` multipass/buffer/iteration/blending/edge-decorations loop, Javet `AM.*` + `animate(env,el,params,prevParams)` + `shaderGroups`. |
+| **Q6** | Shapes & Path | `07-shapes.md` | **Done** | `ev_731c2c2b…` (`StrokeKt.drawStroke`) | 20 live-shape V8 `getPath()`, **relative handle di `KeyableCBKnot` → absolute di `CBKnot`**, `drawing.progress`, fill `COLOR`/`MEDIA`/`GRADIENT`, 13 varian `StrokeEnd`, `<drawing>` point-splat & eraser FBO. |
+| **Q7** | Text & Fonts | `08-text.md` | **Done** | `ev_a5930ab5…` (`TextElementKt.getTextPath`) | **`fontSize * 3.0f` px**, `textspacing` (`letterspacing` em, `linespacing` mult), dual path (bitmap fast-path vs vector path), `texttransform` bbox clustering (contour/letter/word/line), **884 keluarga di `fontdb.json`** + URI `googlefonts`/`imported`/`systemfonts`. |
+| **Q8** | Media & Audio | `09-media.md` | **Done** | `ev_4b791d19…` (`NestedSceneElementKt.retimeNestedScene`) | `MediaFillKt` stencil clip, rumus UV/quad `TextureCropMode` (`STRETCH`/`FIT`/`FILL`), 6 mode retiming precompose (`STRETCH`/`FREEZE`/`BLANK`/`LOOP`/`LOOP_STRETCH`/`OFF`) + super-sampled `fphs`, `speedMap` trapezoidal `2*ds/(v0+v1)`, `<audio>` `gain` keyable. |
+| **Q9** | Warna, Alpha & Frame Quantization | `10-color.md` | **Done** | `ev_1bfcbd44…` (`TimeKt.timeFromFrameNumber`), `ev_e0510b10…` (`ColorKt.atop`) | Straight sRGB `SolidColor` (`toInt` truncates), **premultiplied alpha** di semua FBO (`GL_ONE, GL_ONE_MINUS_SRC_ALPHA`), `fphs` integer math, `timequant` centering, **quirk `SimplexNoiseKt` `p[i % 255]`**, `QuaternionKt` (`x,y,z,w` + column-major `mat4`). |
+| **Q10** | Native (`.so`) | `11-native.md` | **Done** | `ev_6fb28c39…` / `ev_6a07b9ee…` / `ev_6abd2e34…` (`libalight-nanovg.so`), `ev_1876a27a…` / `ev_a341d985…` (`libalight-giflib.so`), `ev_b6bab9b8…` (`libnative-filters.so`) | `libalight-nanovg.so` = NanoVG GLES2 rasterizer, `libalight-giflib.so` = GIF codec, `libnative-filters.so` = Facebook Fresco (tidak dipakai renderer AM), `libjavet-v8` = JS engine. **Nol efek visual proprietary di C++**. |
+| **Q11** | Proteksi pairip & Unknowns | `12-unknowns.md` | **Done** | `ev_ccb17d3e…` | `libpairipcore.so` + 34 aset `\x00IAP` dicatat permanen out-of-scope; 12 file error JADX dievaluasi (non-blocking); gap Q1–Q10 tertutup; sisa caveat runtime/platform web terdokumentasi untuk Fase 1–4. |
