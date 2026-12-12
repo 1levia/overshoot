@@ -22,6 +22,7 @@ export interface CompiledEffectProgram {
     texcoord: number;
   };
   error?: string;
+  warnings?: string[];
 }
 
 /**
@@ -138,12 +139,46 @@ vec3 saturate(vec3 x) { return clamp(x, 0.0, 1.0); }
 vec4 saturate(vec4 x) { return clamp(x, 0.0, 1.0); }
 `.trim();
 
-const FRAGMENT_TEXTURE_HELPERS = `
-struct AC_ImageInfo {
-  sampler2D tex;
-  vec2 size;
-};
+const SAFE_MATH_HELPERS = `
+float ac_safe_pow(float x, float y) {
+  return x <= 0.0 ? (y == 0.0 ? 1.0 : 0.0) : pow(x, y);
+}
+vec2 ac_safe_pow(vec2 x, vec2 y) {
+  return mix(pow(max(x, vec2(1e-7)), y), vec2(0.0), lessThanEqual(x, vec2(0.0)));
+}
+vec3 ac_safe_pow(vec3 x, vec3 y) {
+  return mix(pow(max(x, vec3(1e-7)), y), vec3(0.0), lessThanEqual(x, vec3(0.0)));
+}
+vec4 ac_safe_pow(vec4 x, vec4 y) {
+  return mix(pow(max(x, vec4(1e-7)), y), vec4(0.0), lessThanEqual(x, vec4(0.0)));
+}
+float ac_safe_smoothstep(float e0, float e1, float x) {
+  float d = e1 - e0;
+  if (abs(d) < 1e-7) return x < e0 ? 0.0 : 1.0;
+  float t = clamp((x - e0) / d, 0.0, 1.0);
+  return t * t * (3.0 - 2.0 * t);
+}
+vec2 ac_safe_smoothstep(vec2 e0, vec2 e1, vec2 x) {
+  return vec2(ac_safe_smoothstep(e0.x, e1.x, x.x), ac_safe_smoothstep(e0.y, e1.y, x.y));
+}
+vec3 ac_safe_smoothstep(vec3 e0, vec3 e1, vec3 x) {
+  return vec3(ac_safe_smoothstep(e0.x, e1.x, x.x), ac_safe_smoothstep(e0.y, e1.y, x.y), ac_safe_smoothstep(e0.z, e1.z, x.z));
+}
+vec4 ac_safe_smoothstep(vec4 e0, vec4 e1, vec4 x) {
+  return vec4(ac_safe_smoothstep(e0.x, e1.x, x.x), ac_safe_smoothstep(e0.y, e1.y, x.y), ac_safe_smoothstep(e0.z, e1.z, x.z), ac_safe_smoothstep(e0.w, e1.w, x.w));
+}
+vec2 ac_safe_smoothstep(float e0, float e1, vec2 x) {
+  return vec2(ac_safe_smoothstep(e0, e1, x.x), ac_safe_smoothstep(e0, e1, x.y));
+}
+vec3 ac_safe_smoothstep(float e0, float e1, vec3 x) {
+  return vec3(ac_safe_smoothstep(e0, e1, x.x), ac_safe_smoothstep(e0, e1, x.y), ac_safe_smoothstep(e0, e1, x.z));
+}
+vec4 ac_safe_smoothstep(float e0, float e1, vec4 x) {
+  return vec4(ac_safe_smoothstep(e0, e1, x.x), ac_safe_smoothstep(e0, e1, x.y), ac_safe_smoothstep(e0, e1, x.z), ac_safe_smoothstep(e0, e1, x.w));
+}
+`.trim();
 
+const FRAGMENT_TEXTURE_HELPERS = `
 vec4 texture2D(sampler2D s, vec2 uv) {
   return texture(s, uv);
 }
@@ -240,10 +275,15 @@ function detectRedefinedBuiltins(source: string): Map<string, string> {
 /**
  * Rewrites GLSL ES 1.00 shader body tokens into strict GLSL ES 3.00 (`#version 300 es`)
  * while preserving comments verbatim.
+ *
+ * Also flattens Alight Motion `<texParam>.texture` / `<texParam>.size` struct accesses into
+ * plain top-level `ac_tex_<mapped>` / `ac_size_<mapped>` uniforms so WebGL2 ANGLE backends
+ * (D3D11/Vulkan/Metal) never mis-reflect sampler-only structs when `.size` is unused.
  */
 function rewriteGlslBodyToEs300(
   rawSource: string,
   stage: 'vertex' | 'fragment',
+  textureParamMap: ReadonlyMap<string, string>,
 ): string {
   // Strip any stray #version directive if present
   const withoutVersion = rawSource.replace(/^\s*#version[^\n]*\n?/gm, '');
@@ -258,31 +298,59 @@ function rewriteGlslBodyToEs300(
       if (chunk.startsWith('//') || chunk.startsWith('/*')) {
         return chunk;
       }
-      return chunk.replace(
-        /(\.\s*)?\b([A-Za-z_][A-Za-z0-9_]*)\b/g,
-        (full, dotPrefix: string | undefined, ident: string) => {
+
+      // 1. Flatten `<texParam>.texture` and `<texParam>.size` to flat top-level uniforms
+      const flattened =
+        textureParamMap.size > 0
+          ? chunk.replace(
+              /(\.\s*)?\b([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*(texture|size)\b/g,
+              (full, dotPrefix: string | undefined, ident: string, field: string) => {
+                if (dotPrefix) return full;
+                const mappedTex = textureParamMap.get(ident);
+                if (!mappedTex) return full;
+                return field === 'texture' ? `ac_tex_${mappedTex}` : `ac_size_${mappedTex}`;
+              },
+            )
+          : chunk;
+
+      // 2. Rewrite GLSL ES 1.00 qualifiers, keywords, redefined builtins, and D3D11-safe math
+      return flattened.replace(
+        /(\.\s*)?\b([A-Za-z_][A-Za-z0-9_]*)\b(\s*\()?/g,
+        (
+          full,
+          dotPrefix: string | undefined,
+          ident: string,
+          callParen: string | undefined,
+        ) => {
+          const tail = callParen ?? '';
           if (dotPrefix) {
-            if (ident === 'texture') return `${dotPrefix}tex`;
+            if (ident === 'texture') return `${dotPrefix}tex${tail}`;
             const reserved = ESSL3_RESERVED_MAP[ident];
-            if (reserved) return `${dotPrefix}${reserved}`;
+            if (reserved) return `${dotPrefix}${reserved}${tail}`;
             return full;
           }
           if (ident === 'varying') {
-            return stage === 'vertex' ? 'out' : 'in';
+            return (stage === 'vertex' ? 'out' : 'in') + tail;
           }
           if (ident === 'attribute' && stage === 'vertex') {
-            return 'in';
+            return 'in' + tail;
           }
           if (ident === 'gl_FragColor' && stage === 'fragment') {
-            return 'ac_fragColor';
+            return 'ac_fragColor' + tail;
           }
           if (ident === 'texture') {
-            return 'ac_kw_texture';
+            return 'ac_kw_texture' + tail;
+          }
+          if (callParen && ident === 'pow') {
+            return 'ac_safe_pow' + tail;
+          }
+          if (callParen && ident === 'smoothstep') {
+            return 'ac_safe_smoothstep' + tail;
           }
           const reserved = ESSL3_RESERVED_MAP[ident];
-          if (reserved) return reserved;
+          if (reserved) return reserved + tail;
           const fnRename = renamedFunctions.get(ident);
-          if (fnRename) return fnRename;
+          if (fnRename) return fnRename + tail;
           return full;
         },
       );
@@ -294,12 +362,14 @@ function collectUniformMetadata(entry: EffectCatalogEntry): {
   uniformDefs: EffectParamDef[];
   uniformNameMap: Record<string, string>;
   textureParamNames: string[];
+  textureParamMap: Map<string, string>;
   vertexUniformLines: string[];
   fragmentUniformLines: string[];
 } {
   const uniformDefs: EffectParamDef[] = [];
   const uniformNameMap: Record<string, string> = {};
   const textureParamNames: string[] = [];
+  const textureParamMap = new Map<string, string>();
   const vertexUniformLines: string[] = [];
   const fragmentUniformLines: string[] = [];
   const seen = new Set<string>();
@@ -317,7 +387,9 @@ function collectUniformMetadata(entry: EffectCatalogEntry): {
 
     if (param.kind === 'texture') {
       textureParamNames.push(param.id);
-      fragmentUniformLines.push(`uniform AC_ImageInfo ${mapped};`);
+      textureParamMap.set(param.id, mapped);
+      fragmentUniformLines.push(`uniform sampler2D ac_tex_${mapped};`);
+      fragmentUniformLines.push(`uniform vec2 ac_size_${mapped};`);
     } else {
       const decl = `uniform ${glslType} ${mapped};`;
       vertexUniformLines.push(decl);
@@ -329,6 +401,7 @@ function collectUniformMetadata(entry: EffectCatalogEntry): {
     uniformDefs,
     uniformNameMap,
     textureParamNames,
+    textureParamMap,
     vertexUniformLines,
     fragmentUniformLines,
   };
@@ -357,13 +430,17 @@ function findMatchingCounterpartShader(
 
 function buildVertexSource(
   vertexUniformLines: string[],
+  textureParamMap: ReadonlyMap<string, string>,
   customVertexShader?: EffectShaderDef,
 ): string {
   const body = customVertexShader
-    ? rewriteGlslBodyToEs300(customVertexShader.source, 'vertex')
+    ? rewriteGlslBodyToEs300(customVertexShader.source, 'vertex', textureParamMap)
     : DEFAULT_VERTEX_MAIN;
   const includeSaturate =
-    customVertexShader !== undefined && !/\bsaturate\s*\(/.test('') && !/\b(?:float|vec[234])\s+saturate\s*\(/.test(stripComments(customVertexShader.source));
+    customVertexShader !== undefined &&
+    !/\b(?:float|vec[234])\s+saturate\s*\(/.test(stripComments(customVertexShader.source));
+  const includeSafeMath =
+    customVertexShader !== undefined && /\bac_safe_(?:pow|smoothstep)\b/.test(body);
 
   return [
     '#version 300 es',
@@ -380,6 +457,7 @@ function buildVertexSource(
     SHARED_BUILTIN_UNIFORM_DECLS,
     vertexUniformLines.length > 0 ? '\n' + vertexUniformLines.join('\n') : '',
     '',
+    includeSafeMath ? SAFE_MATH_HELPERS + '\n' : '',
     includeSaturate ? SATURATE_HELPERS + '\n' : '',
     'void vertShaderInit() {',
     '  gl_Position = ac_internal_position;',
@@ -394,6 +472,7 @@ function buildVertexSource(
 
 function buildFragmentSource(
   fragmentUniformLines: string[],
+  textureParamMap: ReadonlyMap<string, string>,
   fragmentShader?: EffectShaderDef,
 ): string {
   const precision = resolvePrecision(fragmentShader?.precision);
@@ -401,8 +480,9 @@ function buildFragmentSource(
   const cleanRaw = stripComments(rawSource);
   const userDefinesSaturate = /\b(?:float|vec[234])\s+saturate\s*\(/.test(cleanRaw);
   const body = fragmentShader
-    ? rewriteGlslBodyToEs300(rawSource, 'fragment')
+    ? rewriteGlslBodyToEs300(rawSource, 'fragment', textureParamMap)
     : DEFAULT_FRAGMENT_MAIN;
+  const includeSafeMath = /\bac_safe_(?:pow|smoothstep)\b/.test(body);
 
   return [
     '#version 300 es',
@@ -416,6 +496,7 @@ function buildFragmentSource(
     SHARED_BUILTIN_UNIFORM_DECLS,
     '',
     FRAGMENT_TEXTURE_HELPERS,
+    includeSafeMath ? '\n' + SAFE_MATH_HELPERS : '',
     userDefinesSaturate ? '' : '\n' + SATURATE_HELPERS,
     fragmentUniformLines.length > 0 ? '\n' + fragmentUniformLines.join('\n') : '',
     '',
@@ -440,6 +521,7 @@ export function transpileAmShaderToWebGL2(
     uniformDefs,
     uniformNameMap,
     textureParamNames,
+    textureParamMap,
     vertexUniformLines,
     fragmentUniformLines,
   } = collectUniformMetadata(entry);
@@ -455,8 +537,8 @@ export function transpileAmShaderToWebGL2(
     vertexShaderDef = findMatchingCounterpartShader(entry, shader, 'vertex');
   }
 
-  const vertexSource = buildVertexSource(vertexUniformLines, vertexShaderDef);
-  const fragmentSource = buildFragmentSource(fragmentUniformLines, fragmentShaderDef);
+  const vertexSource = buildVertexSource(vertexUniformLines, textureParamMap, vertexShaderDef);
+  const fragmentSource = buildFragmentSource(fragmentUniformLines, textureParamMap, fragmentShaderDef);
 
   return {
     vertexSource,
@@ -548,11 +630,26 @@ export function compileAmEffectProgram(
     uniformLocations.set(name, gl.getUniformLocation(program, name));
   }
 
+  const warnings: string[] = [];
+  const cleanFragWithoutDecls = stripComments(transpiled.fragmentSource).replace(
+    /uniform\s+(?:sampler2D|vec2)\s+ac_(?:tex|size)_[A-Za-z0-9_]+\s*;/g,
+    '',
+  );
+
   for (const param of transpiled.uniformDefs) {
     const mapped = transpiled.uniformNameMap[param.id] ?? param.id;
     if (param.kind === 'texture') {
-      uniformLocations.set(`${param.id}.tex`, gl.getUniformLocation(program, `${mapped}.tex`));
-      uniformLocations.set(`${param.id}.size`, gl.getUniformLocation(program, `${mapped}.size`));
+      const texUniform = `ac_tex_${mapped}`;
+      const sizeUniform = `ac_size_${mapped}`;
+      const texLoc = gl.getUniformLocation(program, texUniform);
+      const sizeLoc = gl.getUniformLocation(program, sizeUniform);
+      uniformLocations.set(`${param.id}.tex`, texLoc);
+      uniformLocations.set(`${param.id}.size`, sizeLoc);
+      if (!texLoc && new RegExp(`\\b${texUniform}\\b`).test(cleanFragWithoutDecls)) {
+        const msg = `Texture uniform "${texUniform}" in "${entry.id}" did not resolve on GPU.`;
+        console.warn(`[am-render] ${msg}`);
+        warnings.push(msg);
+      }
     } else {
       uniformLocations.set(param.id, gl.getUniformLocation(program, mapped));
     }
@@ -570,5 +667,6 @@ export function compileAmEffectProgram(
       position: gl.getAttribLocation(program, 'ac_internal_position'),
       texcoord: gl.getAttribLocation(program, 'ac_internal_texcoord'),
     },
+    warnings: warnings.length > 0 ? warnings : undefined,
   };
 }

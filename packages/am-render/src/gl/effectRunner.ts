@@ -710,6 +710,13 @@ export class EffectRunner implements IEffectRunner {
   ): IFboTarget | null {
     const gl = this.gl;
     const compiled = this.getOrCompileProgram(entry, shaderIndex);
+    if (compiled.warnings && input.warnings) {
+      for (const w of compiled.warnings) {
+        if (!input.warnings.includes(w)) {
+          input.warnings.push(w);
+        }
+      }
+    }
     if (!compiled.program) {
       if (input.warnings) {
         const msg = `Shader "${entry.id}" failed to compile: ${compiled.error ?? 'unknown error'}`;

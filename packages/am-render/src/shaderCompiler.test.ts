@@ -54,7 +54,8 @@ const ALLOWED_AC_IDENTIFIERS = new Set<string>([
   'ac_internal_position',
   'ac_internal_texcoord',
   'ac_fragColor',
-  'AC_ImageInfo',
+  'ac_safe_pow',
+  'ac_safe_smoothstep',
   'acLTS', // local function parameter in hex/lightning shaders
 ]);
 
@@ -317,7 +318,7 @@ describe.skipIf(!HAS_CATALOG)('Alight Motion effects catalog transpilation & JS 
 
       expect(result.vertexSource.startsWith('#version 300 es')).toBe(true);
       expect(result.fragmentSource.startsWith('#version 300 es')).toBe(true);
-      expect(result.fragmentSource).toContain('struct AC_ImageInfo');
+      expect(result.fragmentSource).not.toContain('struct AC_ImageInfo');
       expect(result.fragmentSource).toContain('vec4 texture2DCv(');
       expect(result.fragmentSource).toContain('return vec4(0.0);');
       expect(result.vertexSource).toContain('void vertShaderInit()');
@@ -343,18 +344,36 @@ describe.skipIf(!HAS_CATALOG)('Alight Motion effects catalog transpilation & JS 
       for (const src of [cleanVert, cleanFrag]) {
         const acIds = src.match(/\bac[A-Z_][A-Za-z0-9_]*\b/g) ?? [];
         for (const id of acIds) {
-          if (id.startsWith('ac_kw_') || id.startsWith('ac_fn_')) continue;
+          if (
+            id.startsWith('ac_kw_') ||
+            id.startsWith('ac_fn_') ||
+            id.startsWith('ac_tex_') ||
+            id.startsWith('ac_size_')
+          ) {
+            continue;
+          }
           expect(ALLOWED_AC_IDENTIFIERS.has(id), `Unknown ac* identifier "${id}" in ${effectId}`).toBe(true);
         }
       }
 
-      // Every non-UI param in entry.params must be declared as a uniform in fragment shader
+      // Every non-UI param in entry.params must be declared as a top-level uniform in fragment shader
       for (const param of result.uniformDefs) {
         const mapped = result.uniformNameMap[param.id] ?? param.id;
-        expect(
-          new RegExp(`uniform\\s+\\w+\\s+${mapped}\\s*;`).test(cleanFrag),
-          `Missing uniform "${mapped}" (from param "${param.id}") in ${effectId}`,
-        ).toBe(true);
+        if (param.kind === 'texture') {
+          expect(
+            new RegExp(`uniform\\s+sampler2D\\s+ac_tex_${mapped}\\s*;`).test(cleanFrag),
+            `Missing texture sampler uniform "ac_tex_${mapped}" (from param "${param.id}") in ${effectId}`,
+          ).toBe(true);
+          expect(
+            new RegExp(`uniform\\s+vec2\\s+ac_size_${mapped}\\s*;`).test(cleanFrag),
+            `Missing texture size uniform "ac_size_${mapped}" (from param "${param.id}") in ${effectId}`,
+          ).toBe(true);
+        } else {
+          expect(
+            new RegExp(`uniform\\s+\\w+\\s+${mapped}\\s*;`).test(cleanFrag),
+            `Missing uniform "${mapped}" (from param "${param.id}") in ${effectId}`,
+          ).toBe(true);
+        }
       }
     }
   }
@@ -399,6 +418,37 @@ describe.skipIf(!HAS_CATALOG)('Alight Motion effects catalog transpilation & JS 
     expect(out.vertexSource).toContain('out mat4 invOrient;');
     expect(out.fragmentSource).toContain('in mat4 invOrient;');
     expect(out.vertexSource).toContain('mat4 ac_fn_inverse(');
+  });
+
+  it('flattens texture structs and guards pow/smoothstep in exposure, offset, lumakey3, lift, and circularripple2', () => {
+    for (const id of [
+      'com.alightcreative.effects.exposure',
+      'com.alightcreative.effects.offset',
+      'com.alightcreative.effects.lumakey3',
+      'com.alightcreative.effects.lift',
+      'com.alightcreative.effects.circularripple2',
+    ]) {
+      const entry = registry.getEffect(id)!;
+      const frag = entry.shaders.find((s) => s.type === 'fragment')!;
+      const out = transpileAmShaderToWebGL2(entry, frag);
+      expect(out.fragmentSource).toContain('uniform sampler2D ac_tex_inputImg;');
+      expect(out.fragmentSource).toContain('ac_tex_inputImg');
+      expect(out.fragmentSource).not.toContain('struct AC_ImageInfo');
+      expect(out.fragmentSource).not.toContain('inputImg.tex');
+    }
+
+    const exp = registry.getEffect('com.alightcreative.effects.exposure')!;
+    const expOut = transpileAmShaderToWebGL2(exp, exp.shaders[0]!);
+    expect(expOut.fragmentSource).toContain('ac_safe_pow(');
+
+    const offset = registry.getEffect('com.alightcreative.effects.offset')!;
+    const offsetOut = transpileAmShaderToWebGL2(offset, offset.shaders[0]!);
+    expect(offsetOut.fragmentSource).toContain('ac_safe_smoothstep(');
+
+    const lift = registry.getEffect('com.alightcreative.effects.lift')!;
+    const liftOut = transpileAmShaderToWebGL2(lift, lift.shaders[0]!);
+    expect(liftOut.fragmentSource).toContain('uniform sampler2D ac_tex_comp;');
+    expect(liftOut.fragmentSource).toContain('ac_tex_comp');
   });
 
   it('transpiles all 315 catalog effects without crashing or leaving invalid syntax', () => {
