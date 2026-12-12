@@ -92,6 +92,8 @@ function formatMp4PhaseLabel(progress: Mp4ExportProgress | null): string {
       return 'Encoding AAC Audio…';
     case 'muxing':
       return 'Muxing MP4…';
+    case 'patching':
+      return 'Applying TikTok Quality Compress Bypass…';
     case 'done':
       return 'Muxing MP4…';
   }
@@ -151,6 +153,7 @@ export function ExportPanel({
   const [fpsPreset, setFpsPreset] = useState<FpsPreset>('project');
   const [qualityPreset, setQualityPreset] = useState<QualityPreset>('standard');
   const [includeAudio, setIncludeAudio] = useState(true);
+  const [tiktokQualityBypass, setTiktokQualityBypass] = useState(true);
   const [isExportingMp4, setIsExportingMp4] = useState(false);
   const [mp4Progress, setMp4Progress] = useState<Mp4ExportProgress | null>(null);
 
@@ -291,7 +294,8 @@ export function ExportPanel({
         height: dims.height,
         fps: targetFps,
         videoBitrate,
-        includeAudio,
+        includeAudio: includeAudio || tiktokQualityBypass,
+        tiktokQualityBypass,
         signal: controller.signal,
         onProgress: (nextProgress) => {
           if (mountedRef.current) {
@@ -307,9 +311,10 @@ export function ExportPanel({
 
       const sizeMb = (result.blob.size / (1024 * 1024)).toFixed(2);
       const audioLabel = result.hasAudio ? 'with AAC audio' : 'video only';
+      const bypassLabel = result.tiktokQualityBypassApplied ? ' · TikTok quality bypass' : '';
       const elapsedLabel = formatElapsedTime(result.elapsedMs);
       setStatusMessage(
-        `Exported ${outName} (${sizeMb} MB · ${result.videoCodec} · ${result.width}×${result.height} @ ${result.fps} fps · ${audioLabel} · ${elapsedLabel}).`,
+        `Exported ${outName} (${sizeMb} MB · ${result.videoCodec} · ${result.width}×${result.height} @ ${result.fps} fps · ${audioLabel}${bypassLabel} · ${elapsedLabel}).`,
       );
     } catch (err) {
       if (!mountedRef.current) return;
@@ -719,38 +724,81 @@ export function ExportPanel({
             <div
               style={{
                 display: 'flex',
-                alignItems: 'center',
+                alignItems: 'flex-start',
                 justifyContent: 'space-between',
                 flexWrap: 'wrap',
                 gap: '8px',
               }}
             >
-              <label
+              <div
                 style={{
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: '7px',
-                  fontSize: '11.5px',
-                  color: mp4ControlsDisabled ? 'var(--text-muted)' : 'var(--text-secondary)',
-                  cursor: mp4ControlsDisabled ? 'not-allowed' : 'pointer',
-                  userSelect: 'none',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '6px',
                 }}
               >
-                <input
-                  type="checkbox"
-                  checked={includeAudio}
-                  disabled={mp4ControlsDisabled}
-                  onChange={(e) => setIncludeAudio(e.target.checked)}
+                <label
                   style={{
-                    accentColor: 'var(--accent)',
-                    width: '13px',
-                    height: '13px',
-                    margin: 0,
-                    cursor: mp4ControlsDisabled ? 'not-allowed' : 'pointer',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '7px',
+                    fontSize: '11.5px',
+                    color:
+                      mp4ControlsDisabled || tiktokQualityBypass
+                        ? 'var(--text-muted)'
+                        : 'var(--text-secondary)',
+                    cursor:
+                      mp4ControlsDisabled || tiktokQualityBypass ? 'not-allowed' : 'pointer',
+                    userSelect: 'none',
                   }}
-                />
-                <span>Include Audio (AAC)</span>
-              </label>
+                >
+                  <input
+                    type="checkbox"
+                    checked={includeAudio || tiktokQualityBypass}
+                    disabled={mp4ControlsDisabled || tiktokQualityBypass}
+                    onChange={(e) => setIncludeAudio(e.target.checked)}
+                    style={{
+                      accentColor: 'var(--accent)',
+                      width: '13px',
+                      height: '13px',
+                      margin: 0,
+                      cursor:
+                        mp4ControlsDisabled || tiktokQualityBypass ? 'not-allowed' : 'pointer',
+                    }}
+                  />
+                  <span>
+                    Include Audio (AAC)
+                    {tiktokQualityBypass ? ' (required for bypass)' : ''}
+                  </span>
+                </label>
+
+                <label
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '7px',
+                    fontSize: '11.5px',
+                    color: mp4ControlsDisabled ? 'var(--text-muted)' : 'var(--text-secondary)',
+                    cursor: mp4ControlsDisabled ? 'not-allowed' : 'pointer',
+                    userSelect: 'none',
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={tiktokQualityBypass}
+                    disabled={mp4ControlsDisabled}
+                    onChange={(e) => setTiktokQualityBypass(e.target.checked)}
+                    style={{
+                      accentColor: 'var(--accent)',
+                      width: '13px',
+                      height: '13px',
+                      margin: 0,
+                      cursor: mp4ControlsDisabled ? 'not-allowed' : 'pointer',
+                    }}
+                  />
+                  <span>TikTok Quality Compress Bypass</span>
+                </label>
+              </div>
 
               {project && totalTime > 0 && (
                 <span className="wm-mono" style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
