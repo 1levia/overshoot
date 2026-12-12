@@ -2,6 +2,7 @@ import type {
   AmBlendingMode,
   AmEffect,
   AmFillType,
+  AmLayer,
   AmPropertyValue,
   AmTextAlign,
   AmTextureCropMode,
@@ -10,6 +11,7 @@ import type {
   Vec2,
   Vec3,
 } from '@web-motion/am-core';
+import type { KeyframeChannel, TimelineKeyEdit } from './timelineKeyframes.js';
 
 export type NewLayerPreset = 'rect' | 'circle' | 'text' | 'nullobj' | 'camera';
 
@@ -122,6 +124,7 @@ export interface ProjectEditorActions {
   ) => void;
 
   // Keyframe navigation & curve editor
+  editTimelineKey: (layer: AmLayer, channel: KeyframeChannel, edit: TimelineKeyEdit) => boolean;
   openCurveEditor: (target: CurveEditorTarget) => void;
   deleteKeyframe: (
     layerId: string,

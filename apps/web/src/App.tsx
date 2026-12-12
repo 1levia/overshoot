@@ -68,6 +68,7 @@ import type {
 } from './editorTypes.js';
 import { ViewportStage } from './components/ViewportStage.js';
 import { TimelineBar } from './components/TimelineBar.js';
+import { editTimelineKeyframe } from './timelineKeyframes.js';
 import { LayerInspector } from './components/LayerInspector.js';
 import { MediaRelinkModal } from './components/MediaRelinkModal.js';
 import { ExportPanel } from './components/ExportPanel.js';
@@ -1546,6 +1547,15 @@ export function App() {
           ),
         );
       },
+      editTimelineKey(layer, channel, edit) {
+        const scene = activeProjectRef.current;
+        if (!scene || isRecordingRef.current) return false;
+        const next = editTimelineKeyframe(scene, layer, channel, edit);
+        if (next === scene) return false;
+        setIsPlaying(false);
+        commitActiveSceneEdit(() => next);
+        return true;
+      },
       openCurveEditor(target) {
         setCurveTarget(target);
       },
@@ -2045,6 +2055,10 @@ export function App() {
         }
         waveformRevision={waveformRevision}
         onSeek={handleSeek}
+        onSeekKeyframe={timeMs => {
+          setIsPlaying(false);
+          handleSeek(timeMs);
+        }}
         onTogglePlay={handleTogglePlay}
         onStepFrame={handleStepFrame}
         onJumpStart={handleJumpStart}

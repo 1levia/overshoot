@@ -7,7 +7,9 @@ import {
   type MouseEvent as ReactMouseEvent,
   type PointerEvent,
 } from 'react';
-import { frameNumberFromTime, type AmKeyable, type AmLayer, type AmProject } from '@web-motion/am-core';
+import { frameNumberFromTime, type AmLayer, type AmProject } from '@web-motion/am-core';
+import { keyTimeMs, layerKeyframeTracks, TIME_EPSILON_MS, type LayerKeyframeTracks } from '../timelineKeyframes.js';
+import { TimelineKeyframeLane } from './TimelineKeyframeLane.js';
 import type { NewLayerPreset, ProjectEditorActions } from '../editorTypes.js';
 import '../editor-stage-timeline.css';
 
@@ -21,6 +23,7 @@ export interface TimelineBarProps {
   selectedLayerId: string | null;
   hiddenOverrides: Record<string, boolean>;
   onSeek: (timeMs: number) => void;
+  onSeekKeyframe: (timeMs: number) => void;
   onTogglePlay: () => void;
   onStepFrame: (deltaFrames: number) => void;
   onJumpStart: () => void;
@@ -38,7 +41,6 @@ const SPEED_OPTIONS = [0.25, 0.5, 1, 2] as const;
 const ZOOM_OPTIONS = [1, 2, 4] as const;
 const DRAG_THRESHOLD_PX = 3;
 const SNAP_THRESHOLD_MS = 80;
-const KF_DEDUP_MS = 20;
 const MIN_CLIP_DURATION_MS = 32;
 const WAVEFORM_BUCKETS = 160;
 const WAVEFORM_VIEWBOX_H = 32;
@@ -75,13 +77,6 @@ interface ClipDragVisual {
   clientX: number;
   clientY: number;
   snappedMs: number | null;
-}
-
-interface TimelineKeyframeMarker {
-  sceneTimeMs: number;
-  pctInClip: number;
-  count: number;
-  effectOnly: boolean;
 }
 
 interface ClipWaveformVisual {
@@ -157,74 +152,6 @@ function isLayerHidden(layer: AmLayer, hiddenOverrides: Record<string, boolean>)
   const override = hiddenOverrides[layer.id];
   if (override !== undefined) return override;
   return Boolean(layer.hidden);
-}
-
-function collectLayerKeyframes(layer: AmLayer, totalTime: number): TimelineKeyframeMarker[] {
-  const duration = layer.endTime - layer.startTime;
-  if (duration <= 0 || totalTime <= 0) return [];
-
-  const visStart = Math.max(0, Math.min(totalTime, layer.startTime));
-  const visEnd = Math.max(visStart, Math.min(totalTime, layer.endTime));
-  const visSpan = visEnd - visStart;
-  if (visSpan <= 0) return [];
-
-  const raw: Array<{ ms: number; isEffect: boolean }> = [];
-
-  const pushKeyable = (keyable: AmKeyable<unknown> | undefined, isEffect: boolean) => {
-    if (!keyable || !keyable.keyed || keyable.keyframes.length === 0) return;
-    for (const kf of keyable.keyframes) {
-      if (!Number.isFinite(kf.t)) continue;
-      const sceneMs = Math.round(layer.startTime + kf.t * duration);
-      if (sceneMs >= layer.startTime && sceneMs <= layer.endTime && sceneMs >= visStart && sceneMs <= visEnd) {
-        raw.push({ ms: sceneMs, isEffect });
-      }
-    }
-  };
-
-  pushKeyable(layer.transform.location, false);
-  pushKeyable(layer.transform.pivot, false);
-  pushKeyable(layer.transform.rotation, false);
-  pushKeyable(layer.transform.scale, false);
-  pushKeyable(layer.transform.skew, false);
-  pushKeyable(layer.transform.opacity, false);
-  pushKeyable(layer.fillColor, false);
-
-  for (const eff of layer.effects) {
-    for (const prop of eff.propertyList) {
-      if (!prop.keyed || prop.keyframes.length === 0) continue;
-      for (const kf of prop.keyframes) {
-        if (!Number.isFinite(kf.t)) continue;
-        const sceneMs = Math.round(layer.startTime + kf.t * duration);
-        if (sceneMs >= layer.startTime && sceneMs <= layer.endTime && sceneMs >= visStart && sceneMs <= visEnd) {
-          raw.push({ ms: sceneMs, isEffect: true });
-        }
-      }
-    }
-  }
-
-  if (raw.length === 0) return [];
-  raw.sort((a, b) => a.ms - b.ms);
-
-  const deduped: TimelineKeyframeMarker[] = [];
-  for (const item of raw) {
-    const prev = deduped[deduped.length - 1];
-    if (prev && Math.abs(item.ms - prev.sceneTimeMs) <= KF_DEDUP_MS) {
-      prev.count += 1;
-      if (!item.isEffect) {
-        prev.effectOnly = false;
-      }
-    } else {
-      const pctInClip = Math.min(100, Math.max(0, ((item.ms - visStart) / visSpan) * 100));
-      deduped.push({
-        sceneTimeMs: item.ms,
-        pctInClip,
-        count: 1,
-        effectOnly: item.isEffect,
-      });
-    }
-  }
-
-  return deduped;
 }
 
 function findSnapCandidate(
@@ -356,6 +283,7 @@ export function TimelineBar({
   selectedLayerId,
   hiddenOverrides,
   onSeek,
+  onSeekKeyframe,
   onTogglePlay,
   onStepFrame,
   onJumpStart,
@@ -369,6 +297,8 @@ export function TimelineBar({
   waveformRevision,
 }: TimelineBarProps) {
   const [timelineZoom, setTimelineZoom] = useState<number>(1);
+  const [keysOpen, setKeysOpen] = useState(false);
+  const [pickedChannel, setPickedChannel] = useState<{ layerId: string; id: string } | null>(null);
   const [addMenuPos, setAddMenuPos] = useState<{ left: number; bottom: number } | null>(null);
   const [dragVisual, setDragVisual] = useState<ClipDragVisual | null>(null);
 
@@ -415,14 +345,22 @@ export function TimelineBar({
       currentTimeMs < selectedLayer.endTime - 32,
   );
 
-  const keyframesByLayerId = useMemo(() => {
-    const map = new Map<string, TimelineKeyframeMarker[]>();
-    if (!project || totalTime <= 0) return map;
-    for (const layer of project.layers) {
-      map.set(layer.id, collectLayerKeyframes(layer, totalTime));
-    }
-    return map;
-  }, [project, totalTime]);
+  // Layers are immutable: editing one property shouldn't rescan all other layers' effects.
+  const tracksFor = useMemo(() => {
+    const cache = new WeakMap<AmLayer, LayerKeyframeTracks>();
+    return (layer: AmLayer) => {
+      let tracks = cache.get(layer);
+      if (!tracks) {
+        tracks = layerKeyframeTracks(layer, totalTime);
+        cache.set(layer, tracks);
+      }
+      return tracks;
+    };
+  }, [totalTime]);
+
+  const tracks = selectedLayer && totalTime > 0 ? tracksFor(selectedLayer) : undefined;
+  const pickedId = pickedChannel?.layerId === selectedLayerId ? pickedChannel?.id : undefined;
+  const channel = tracks?.channels.find(ch => ch.id === pickedId) ?? tracks?.channels[0];
 
   const waveformsByLayerId = useMemo(() => {
     void waveformRevision;
@@ -948,6 +886,24 @@ export function TimelineBar({
 
                 <button
                   type="button"
+                  className={`wm-tl-tool-btn ${keysOpen && selectedLayer ? 'is-accent' : ''}`}
+                  disabled={!tracks}
+                  aria-expanded={Boolean(keysOpen && tracks)}
+                  title="Show or hide the selected layer’s keyframe editor"
+                  onKeyDown={e => { if (e.key === ' ') e.stopPropagation(); }}
+                  onClick={() => {
+                    if (!keysOpen && selectedLayer && tracks && channel) {
+                      if (isPlaying) onTogglePlay();
+                      setPickedChannel({ layerId: selectedLayer.id, id: pickedId ?? tracks.markers[0]?.channelId ?? channel.id });
+                    }
+                    setKeysOpen(!keysOpen);
+                  }}
+                >
+                  Keyframes
+                </button>
+
+                <button
+                  type="button"
                   className={`wm-tl-tool-btn ${hasBookmarkAtPlayhead ? 'is-mark-active' : ''}`}
                   disabled={!project}
                   onClick={() => editor.toggleBookmarkAtTime(Math.round(currentTimeMs))}
@@ -1188,6 +1144,22 @@ export function TimelineBar({
               </div>
             </div>
 
+            {keysOpen && editor && selectedLayer && tracks && channel && (
+              <TimelineKeyframeLane
+                key={selectedLayer.id}
+                layer={selectedLayer}
+                channels={tracks.channels}
+                channel={channel}
+                editor={editor}
+                currentTimeMs={currentTimeMs}
+                totalTime={totalTime}
+                fphs={fphs}
+                zoom={timelineZoom}
+                onChannelChange={id => setPickedChannel({ layerId: selectedLayer.id, id })}
+                onSeek={onSeekKeyframe}
+              />
+            )}
+
             {/* Multi-Track Layer Clip Bars */}
             <div className="wm-tracks-wrap">
               {reversedLayers.map((layer, idx) => {
@@ -1200,7 +1172,7 @@ export function TimelineBar({
                 const editable = Boolean(editor && !locked);
                 const isDraggingThis = dragVisual?.layerId === layer.id;
                 const displayName = layer.label || `#${layer.id}`;
-                const keyframes = keyframesByLayerId.get(layer.id) ?? [];
+                const layerTracks = totalTime > 0 ? tracksFor(layer) : undefined;
                 const audioWaveform =
                   layer.tag === 'audio' ? waveformsByLayerId.get(layer.id) : undefined;
 
@@ -1330,23 +1302,31 @@ export function TimelineBar({
                         )}
 
                         {/* Keyframe Diamonds Inside Clip Bar */}
-                        {keyframes.map((kf, kIdx) => {
-                          const atPlayhead = Math.abs(currentTimeMs - kf.sceneTimeMs) <= 20;
+                        {layerTracks?.markers.map((kf, kIdx) => {
+                          const atPlayhead = Math.abs(currentTimeMs - kf.sceneTimeMs) <= TIME_EPSILON_MS;
                           return (
                             <button
                               key={`${layer.id}-kf-${kf.sceneTimeMs}-${kIdx}`}
                               type="button"
                               className="wm-kf-diamond-btn"
                               style={{ left: `${kf.pctInClip}%` }}
-                              title={`Keyframe · ${formatSmpte(kf.sceneTimeMs, fps)} (${kf.sceneTimeMs} ms)${
-                                kf.count > 1 ? ` · ${kf.count} props` : ''
-                              }`}
+                              title={`Keyframe · ${formatSmpte(kf.sceneTimeMs, fps)} (${Number(kf.sceneTimeMs.toFixed(2))} ms)${
+                                kf.count > 1 ? ` · ${kf.count} keys` : ''
+                              }${editor ? ' — Click to edit by property' : ''}`}
+                              onKeyDown={e => { if (e.key === ' ') e.stopPropagation(); }}
                               onPointerDown={(e) => e.stopPropagation()}
                               onDoubleClick={(e) => e.stopPropagation()}
                               onClick={(e) => {
                                 e.stopPropagation();
                                 onSelectLayer(layer.id);
-                                onSeek(kf.sceneTimeMs);
+                                onSeekKeyframe(kf.sceneTimeMs);
+                                if (editor) {
+                                  const id = keysOpen && selected && channel && channel.keyable.keyframes.some(
+                                    key => Math.abs(keyTimeMs(layer, key.t) - kf.sceneTimeMs) <= TIME_EPSILON_MS,
+                                  ) ? channel.id : kf.channelId;
+                                  setPickedChannel({ layerId: layer.id, id });
+                                  setKeysOpen(true);
+                                }
                               }}
                             >
                               <span
