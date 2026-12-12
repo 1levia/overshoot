@@ -29,7 +29,7 @@ packages/am-core
      │
      ▼
 packages/am-render
-  ├── EffectRegistry      -> Memuat katalog bawaan editor atau katalog pilihan pengguna
+  ├── EffectRegistry      -> Memuat katalog bawaan editor
   ├── JsEffectSandbox     -> Menjalankan efek auto-transform & generator path shape
   ├── ShaderPipeline      -> Menyusun preamble GLSL AM -> WebGL2 + ping-pong FBO
   └── WebGL2Renderer      -> Render frame pada timestamp t (compositing, blend, lift, embedScene)

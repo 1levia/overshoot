@@ -29,7 +29,7 @@ Create a one-second fade to see how the timeline and inspector work together.
 
 ## Work with existing projects
 
-Choose **Open XML** to import an Alight Motion composition. If an image, video, or audio layer references a file from another device, click the media indicator in the toolbar and relink the original file. The editor includes its effect and shape catalog. Select a layer and open **Inspector → + Add Effect** to browse effects. The **FX Ready** button lets you load a custom catalog.
+Choose **Open XML** to import an Alight Motion composition. If an image, video, or audio layer references a file from another device, click the media indicator in the toolbar and relink the original file. The editor includes its effect and shape catalog. Select a layer and open **Inspector → + Add Effect** to browse effects.
 
 Open **Library** to revisit saved projects and manage custom fonts. The library uses IndexedDB and belongs to the current browser profile and site. To move a composition to another device, export its XML and keep the source media alongside it.
 

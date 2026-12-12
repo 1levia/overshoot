@@ -271,12 +271,6 @@ function inferMediaKind(mimeOrName?: string): 'image' | 'video' | 'audio' | 'unk
   return 'unknown';
 }
 
-function isValidCatalog(data: unknown): data is EffectCatalog {
-  if (typeof data !== 'object' || data === null) return false;
-  const candidate = data as Record<string, unknown>;
-  return Array.isArray(candidate['effects']) && Array.isArray(candidate['shapes']);
-}
-
 const builtInCatalog: EffectCatalog = JSON.parse(catalogText);
 
 function captureCanvasThumbnail(canvas: HTMLCanvasElement | null): string | undefined {
@@ -300,7 +294,6 @@ export function App() {
   const [project, setProject] = useState<AmProject | null>(null);
   const [rawXml, setRawXml] = useState<string | null>(null);
   const [fileName, setFileName] = useState<string>('');
-  const [catalog, setCatalog] = useState<EffectCatalog>(builtInCatalog);
   const [localStatus, setLocalStatus] = useState<LocalAssetsStatus>({
     hasCatalog: false,
     hasSample: false,
@@ -350,7 +343,6 @@ export function App() {
   const rendererRef = useRef<AmSceneRenderer | null>(null);
   const historyRef = useRef<EditorHistory<AmProject> | null>(null);
   const xmlInputRef = useRef<HTMLInputElement | null>(null);
-  const catalogInputRef = useRef<HTMLInputElement | null>(null);
 
   const projectRef = useRef<AmProject | null>(null);
   const activeProjectRef = useRef<AmProject | null>(null);
@@ -649,9 +641,6 @@ export function App() {
         setErrorMessage('');
 
         if (renderer) {
-          if (catalog) {
-            renderer.setCatalog(catalog);
-          }
           renderer.resize(
             Math.max(1, parsed.scene.width || 540),
             Math.max(1, parsed.scene.height || 960),
@@ -675,7 +664,7 @@ export function App() {
         setErrorMessage(err instanceof Error ? err.message : String(err));
       }
     },
-    [catalog, checkerboard, muted, showToast, syncMediaAssetsFromRenderer],
+    [checkerboard, muted, showToast, syncMediaAssetsFromRenderer],
   );
 
   const handleOpenXmlFile = useCallback(
@@ -712,30 +701,6 @@ export function App() {
       setLoadingSample(false);
     }
   }, [loadXmlText, localStatus.sampleName]);
-
-  const handleCatalogFileChange = async (event: ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0];
-    event.target.value = '';
-    if (!file) return;
-    try {
-      const text = await file.text();
-      const parsed: unknown = JSON.parse(text);
-      if (!isValidCatalog(parsed)) {
-        throw new Error('Selected JSON is not a valid effects-catalog.json (missing effects/shapes arrays).');
-      }
-      setCatalog(parsed);
-      rendererRef.current?.setCatalog(parsed);
-      if (projectRef.current) {
-        renderAtTime(currentTimeRef.current, isPlayingRef.current);
-      }
-      setErrorMessage('');
-      showToast(
-        `Loaded catalog: ${parsed.effects.length} effects & ${parsed.shapes.length} shapes`,
-      );
-    } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : String(err));
-    }
-  };
 
   // Playback requestAnimationFrame loop
   useEffect(() => {
@@ -1186,7 +1151,6 @@ export function App() {
     setShowLibraryModal(false);
 
     if (renderer) {
-      if (catalog) renderer.setCatalog(catalog);
       renderer.setProject(proj);
       renderer.setCheckerboard(checkerboard);
       renderer.setAudioMuted(muted);
@@ -1198,7 +1162,7 @@ export function App() {
 
     syncMediaAssetsFromRenderer(proj);
     showToast('Created blank 1080×1920 · 60fps project');
-  }, [catalog, checkerboard, muted, showToast, syncMediaAssetsFromRenderer]);
+  }, [checkerboard, muted, showToast, syncMediaAssetsFromRenderer]);
 
   const handleAddMediaFilesAsLayers = useCallback(
     async (files: File[]) => {
@@ -1948,27 +1912,6 @@ export function App() {
 
           <button
             type="button"
-            className={`wm-pill wm-mono ${catalog ? 'is-ok' : 'is-warn'}`}
-            onClick={() => catalogInputRef.current?.click()}
-            title={
-              catalog
-                ? `${catalog.effects.length} effects & ${catalog.shapes.length} shapes loaded — click to load another effects-catalog.json`
-                : 'No effect catalog loaded — click to load local effects-catalog.json'
-            }
-          >
-            <span className="wm-status-dot" />
-            {catalog ? `${catalog.effects.length} FX Ready` : 'No Catalog'}
-          </button>
-          <input
-            ref={catalogInputRef}
-            type="file"
-            accept=".json,application/json"
-            className="wm-hidden-input"
-            onChange={(e) => void handleCatalogFileChange(e)}
-          />
-
-          <button
-            type="button"
             className={`wm-pill wm-mono ${mediaPillClass}`}
             disabled={!project}
             onClick={() => setShowMediaModal(true)}
@@ -2020,7 +1963,7 @@ export function App() {
 
         <LayerInspector
           project={activeProject}
-          catalog={catalog}
+          catalog={builtInCatalog}
           layerStates={layerStates}
           currentTimeMs={currentTimeMs}
           selectedLayerId={selectedLayerId}
@@ -2105,7 +2048,7 @@ export function App() {
       {/* Searchable 315-Effect Browser */}
       <AddEffectModal
         open={addEffectLayerId !== null}
-        catalog={catalog}
+        catalog={builtInCatalog}
         onSelectEffect={handleSelectAddEffect}
         onClose={() => setAddEffectLayerId(null)}
       />
