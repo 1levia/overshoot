@@ -55,3 +55,7 @@ Overshoot uses npm workspaces. Run `npm test` for the Vitest suite, `npm run typ
 | [`packages/am-render`](packages/am-render) | WebGL 2 rendering, layer compositing, and effect execution |
 
 Design notes and the development plan are available in Indonesian. [Architecture](docs/ARCHITECTURE.md) · [Project plan](docs/PLAN.md)
+
+## Contributors
+
+- [@1levia](https://github.com/1levia)
