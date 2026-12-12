@@ -1,10 +1,12 @@
 # Overshoot
 
-Overshoot adalah editor animasi berbasis web untuk membuka proyek XML Alight Motion, mengatur gerakan layer lewat keyframe, dan mengekspor hasilnya langsung dari browser.
+Overshoot is a browser-based motion graphics editor for Alight Motion XML projects. Build a composition from text, shapes, and media, adjust its timing on a keyframe timeline, and preview the result on a WebGL 2 canvas.
 
-## Menjalankan editor
+![Overshoot editing an arc study. Five position keyframes on the timeline trace the path of the selected orange disc.](docs/editor-preview.png)
 
-Gunakan Node.js 22.12 atau lebih baru, npm, dan browser dengan dukungan WebGL 2.
+## Run locally
+
+Use Node.js 22.12 or later, npm, and a browser with WebGL 2 support. From a terminal, clone the repository and start the editor.
 
 ```sh
 git clone https://github.com/kexlyu24/overshoot.git
@@ -14,25 +16,42 @@ npm run build
 npm run dev
 ```
 
-Build pertama menyiapkan paket internal yang dipakai editor. Buka alamat lokal yang ditampilkan Vite di terminal. Untuk sesi berikutnya, jalankan `npm run dev` dari folder repo.
+Open the local URL printed by Vite. The initial build compiles the project model and renderer that the web app imports. On subsequent launches, run `npm run dev` from the repository root.
 
-## Mencoba proyek pertama
+## Animate a text layer
 
-1. Klik **+ New** untuk mulai dari proyek kosong, atau **Open XML** untuk membuka proyek Alight Motion.
-2. Jika proyek XML memakai gambar, audio, atau video yang belum terbaca, klik indikator media di bilah atas lalu hubungkan file sumber dari perangkat.
-3. Pilih layer di timeline. Geser penanda waktu untuk melihat perubahan antar-keyframe di pratinjau.
-4. Buka **Library** untuk menyimpan dan membuka kembali proyek di browser yang sama. Library memakai IndexedDB, sehingga menghapus data situs juga menghapus salinan lokal.
-5. Klik **Export**. Pilih **Save PNG** untuk mengambil satu frame atau **Save XML** untuk menyimpan proyek yang bisa diedit lagi. Untuk video, pilih MP4 jika browser mendukung encoder H.264 melalui WebCodecs, atau WebM jika MediaRecorder tersedia.
+Create a one-second fade to see how the timeline and inspector work together.
 
-## Pengembangan
+1. Click **+ New**. The editor creates a five-second portrait composition with a text layer selected and the playhead at the start.
+2. Open **Keyframes** in the timeline, choose **Opacity** from the **Property** menu, and click **Add key**. This records the text at full opacity.
+3. Click the one-second mark on the timeline ruler and click **Add key** again. Open the **Inspector** tab and set **Opacity** to **0%**.
+4. Drag the playhead back through the first second to preview the fade. To change its pace, select the second keyframe and open **Curve…**.
 
-Jalankan perintah berikut dari folder utama repo.
+## Work with existing projects
 
-| Perintah | Kegunaan |
+Choose **Open XML** to import an Alight Motion composition. If an image, video, or audio layer references a file from another device, click the media indicator in the toolbar and relink the original file. Effects that depend on an external catalog require a local `effects-catalog.json`, which you can load from **No Catalog**.
+
+Open **Library** to revisit saved projects and manage custom fonts. The library uses IndexedDB and belongs to the current browser profile and site. To move a composition to another device, export its XML and keep the source media alongside it.
+
+## Export
+
+Open **Export** and choose the output that fits your workflow.
+
+| Output | Contents | Browser support |
+| --- | --- | --- |
+| Project XML | An editable composition with its layers and keyframes | Standard file download |
+| PNG | A still of the frame at the playhead | Canvas image export |
+| MP4 | A frame-by-frame H.264 render with configurable resolution, frame rate, and bitrate | WebCodecs with an H.264 encoder. Audio export also requires AAC encoding support. |
+| WebM | A real-time recording of the canvas during playback | Canvas capture and a WebM-capable MediaRecorder |
+
+## Development
+
+Overshoot uses npm workspaces. Run `npm test` for the Vitest suite, `npm run typecheck` for TypeScript checks, and `npm run build` for a production build. Vite writes the built web app to `apps/web/dist`.
+
+| Workspace | Responsibility |
 | --- | --- |
-| `npm test` | Menjalankan rangkaian tes Vitest. |
-| `npm test -- apps/web/src/timelineKeyframes.test.ts` | Menjalankan tes khusus keyframe timeline. |
-| `npm run typecheck` | Memeriksa tipe TypeScript di seluruh workspace. |
-| `npm run build` | Membangun paket inti, renderer, dan aplikasi web secara berurutan. |
+| [`apps/web`](apps/web) | React editor, timeline, layer inspector, project library, and export controls |
+| [`packages/am-core`](packages/am-core) | XML parsing and serialization, scene editing, keyframe interpolation, and easing |
+| [`packages/am-render`](packages/am-render) | WebGL 2 rendering, layer compositing, and effect execution |
 
-Antarmuka editor ada di `apps/web`. Parser XML dan evaluasi keyframe ada di `packages/am-core`, sedangkan renderer WebGL ada di `packages/am-render`. Untuk rincian desain dan arah pengembangan, baca [arsitektur sistem](docs/ARCHITECTURE.md) dan [rencana proyek](docs/PLAN.md).
+Design notes and the development plan are available in Indonesian. [Architecture](docs/ARCHITECTURE.md) · [Project plan](docs/PLAN.md)
