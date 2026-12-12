@@ -12,6 +12,8 @@ import '../editor-inspector.css';
 export interface CurveEditorModalProps {
   open: boolean;
   target: CurveEditorTarget | null;
+  copiedCurve?: string | null;
+  onCopyCurve?: (easing: string) => void;
   onApply: (easing: string) => void;
   onClose: () => void;
 }
@@ -87,14 +89,29 @@ function normalizeSpec(spec: string): string {
   return spec.trim().replace(/\s+/g, ' ');
 }
 
+function parsePastedEasing(raw: string): string {
+  const cleaned = normalizeSpec(raw);
+  if (!cleaned) return 'linear';
+  const cssMatch = cleaned.match(
+    /^cubic-bezier\(\s*([+-]?\d*\.?\d+)\s*,\s*([+-]?\d*\.?\d+)\s*,\s*([+-]?\d*\.?\d+)\s*,\s*([+-]?\d*\.?\d+)\s*\)$/i,
+  );
+  if (cssMatch) {
+    return `cubicBezier ${cssMatch[1]} ${cssMatch[2]} ${cssMatch[3]} ${cssMatch[4]}`;
+  }
+  return cleaned;
+}
+
 export function CurveEditorModal({
   open,
   target,
+  copiedCurve,
+  onCopyCurve,
   onApply,
   onClose,
 }: CurveEditorModalProps) {
   const [draftEasing, setDraftEasing] = useState<string>('linear');
   const [draggingHandle, setDraggingHandle] = useState<'p1' | 'p2' | null>(null);
+  const [justCopied, setJustCopied] = useState(false);
   const [previewState, setPreviewState] = useState<{ t: number; v: number; forward: boolean }>({
     t: 0,
     v: 0,
@@ -103,12 +120,27 @@ export function CurveEditorModal({
 
   const svgRef = useRef<SVGSVGElement | null>(null);
   const draftRef = useRef<string>(draftEasing);
+  const copyTimerRef = useRef<number | null>(null);
   draftRef.current = draftEasing;
+
+  // Cleanup copy feedback timer on unmount
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   // Sync draft easing when modal opens or switches target
   useEffect(() => {
     if (open && target) {
       setDraftEasing(target.currentEasing?.trim() || 'linear');
+    }
+    setJustCopied(false);
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
     }
   }, [open, target]);
 
@@ -277,6 +309,26 @@ export function CurveEditorModal({
   const dotPct = trackPct(previewState.v);
   const barLeftPct = Math.min(bound0Pct, dotPct);
   const barWidthPct = Math.abs(dotPct - bound0Pct);
+
+  const trimmedCopiedCurve = copiedCurve?.trim() || '';
+
+  const handleCopyCurve = () => {
+    const serializedEasing = normalizeSpec(draftEasing) || 'linear';
+    onCopyCurve?.(serializedEasing);
+    setJustCopied(true);
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = window.setTimeout(() => {
+      setJustCopied(false);
+      copyTimerRef.current = null;
+    }, 1400);
+  };
+
+  const handlePasteCurve = () => {
+    if (!trimmedCopiedCurve) return;
+    setDraftEasing(parsePastedEasing(trimmedCopiedCurve));
+  };
 
   const handleApply = () => {
     onApply(draftEasing.trim() || 'linear');
@@ -625,13 +677,36 @@ export function CurveEditorModal({
         </div>
 
         <div className="wme-modal-footer">
-          <button
-            type="button"
-            className="wm-btn wm-btn-sm wm-btn-ghost"
-            onClick={() => setDraftEasing('linear')}
-          >
-            Reset (Linear)
-          </button>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              className="wm-btn wm-btn-sm wm-btn-ghost"
+              onClick={() => setDraftEasing('linear')}
+            >
+              Reset (Linear)
+            </button>
+            <button
+              type="button"
+              className={`wm-btn wm-btn-sm ${justCopied ? 'wm-btn-accent-outline' : ''}`}
+              onClick={handleCopyCurve}
+              title="Copy current easing curve"
+            >
+              {justCopied ? 'Copied!' : 'Copy Curve'}
+            </button>
+            <button
+              type="button"
+              className={`wm-btn wm-btn-sm ${trimmedCopiedCurve ? 'wm-btn-cyan' : ''}`}
+              disabled={!trimmedCopiedCurve}
+              onClick={handlePasteCurve}
+              title={
+                trimmedCopiedCurve
+                  ? `Paste curve (${trimmedCopiedCurve})`
+                  : 'Copy a curve first to paste'
+              }
+            >
+              Paste Curve
+            </button>
+          </div>
           <div className="wme-modal-footer-right">
             <button type="button" className="wm-btn wm-btn-sm" onClick={onClose}>
               Cancel

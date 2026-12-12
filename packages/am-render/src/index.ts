@@ -56,7 +56,11 @@ export {
   type MediaTextureResult,
   type AudioBufferSourceRecord,
 } from './raster/mediaManager.js';
-export { AmAudioEngine } from './audio/audioEngine.js';
+export {
+  AmAudioEngine,
+  computeWaveformPeaks,
+  type AudioWaveformData,
+} from './audio/audioEngine.js';
 export {
   WebGL2SceneRenderer,
   createSceneRenderer,

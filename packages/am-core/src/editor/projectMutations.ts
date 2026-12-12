@@ -15,6 +15,7 @@ import type {
   AmKeyableCBKnot,
   AmKeyframe,
   AmLayer,
+  AmMediaItem,
   AmPathContour,
   AmPathData,
   AmPathStroke,
@@ -1665,5 +1666,551 @@ export function toggleBookmark(
   return {
     ...project,
     bookmarks: nextBookmarks,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Pro Mutations: Effect Clipboard, Media Layers, Grouping & Nested Navigation
+// ---------------------------------------------------------------------------
+
+export interface AddMediaLayerOptions {
+  kind: 'image' | 'video' | 'audio';
+  uri: string;
+  fileName: string;
+  width?: number;
+  height?: number;
+  durationMs?: number;
+  startTimeMs?: number;
+  mimeType?: string;
+}
+
+export interface SceneBreadcrumb {
+  layerId: string | null;
+  label: string;
+}
+
+function collectReferencedMediaUris(layers: readonly AmLayer[], uris: Set<string>): void {
+  for (const layer of layers) {
+    if (layer.fillImage) {
+      uris.add(layer.fillImage);
+    }
+    if (layer.fillVideo) {
+      uris.add(layer.fillVideo);
+    }
+    if (layer.src) {
+      uris.add(layer.src);
+    }
+    for (const prop of Object.values(layer.shapeProperties)) {
+      if (prop.rawType.trim().toLowerCase() === 'uri' && typeof prop.value === 'string' && prop.value) {
+        uris.add(prop.value);
+      }
+    }
+    for (const eff of layer.effects) {
+      const props = getNormalizedPropertyList(eff);
+      for (const prop of props) {
+        if (prop.rawType.trim().toLowerCase() === 'uri' && typeof prop.value === 'string' && prop.value) {
+          uris.add(prop.value);
+        }
+      }
+    }
+    if (layer.nestedScene) {
+      for (const item of layer.nestedScene.media) {
+        if (item.uri) {
+          uris.add(item.uri);
+        }
+      }
+      collectReferencedMediaUris(layer.nestedScene.layers, uris);
+    }
+  }
+}
+
+function fitMediaHalfExtents(
+  sceneWidth: number,
+  sceneHeight: number,
+  mediaWidth?: number,
+  mediaHeight?: number,
+): Vec2 {
+  const safeSceneW = Number.isFinite(sceneWidth) && sceneWidth > 0 ? sceneWidth : 1280;
+  const safeSceneH = Number.isFinite(sceneHeight) && sceneHeight > 0 ? sceneHeight : 720;
+
+  if (
+    mediaWidth !== undefined &&
+    mediaHeight !== undefined &&
+    Number.isFinite(mediaWidth) &&
+    Number.isFinite(mediaHeight) &&
+    mediaWidth > 0 &&
+    mediaHeight > 0
+  ) {
+    const scale = Math.min(safeSceneW / mediaWidth, safeSceneH / mediaHeight);
+    return {
+      x: normalizeZero((mediaWidth * scale) / 2),
+      y: normalizeZero((mediaHeight * scale) / 2),
+    };
+  }
+
+  return {
+    x: normalizeZero(safeSceneW / 2),
+    y: normalizeZero(safeSceneH / 2),
+  };
+}
+
+/**
+ * Deep-clone an `AmEffect` (properties, propertyList, keyframes, animators, flags)
+ * and append it to the target layer's `effects` and `effectIds`.
+ * Returns `project` unchanged if the layer does not exist or is locked.
+ */
+export function pasteEffectToLayer(
+  project: AmProject,
+  layerId: string,
+  effect: AmEffect,
+): AmProject {
+  return mapLayerById(project, layerId, (layer) => {
+    if (layer.locked) {
+      return layer;
+    }
+    const clonedPropertyList = getNormalizedPropertyList(effect).map((prop) =>
+      structuredClone(prop),
+    );
+    const clonedEffect: AmEffect = {
+      id: effect.id,
+      ...(effect.locallyApplied !== undefined ? { locallyApplied: effect.locallyApplied } : {}),
+      ...(effect.hidden !== undefined ? { hidden: effect.hidden } : {}),
+      properties: rebuildEffectPropertiesMap(clonedPropertyList),
+      propertyList: clonedPropertyList,
+    };
+    const nextEffects = [...layer.effects, clonedEffect];
+    return {
+      ...layer,
+      effects: nextEffects,
+      effectIds: syncEffectIds(nextEffects),
+    };
+  });
+}
+
+/**
+ * Add an image, video, or audio media layer at the top of `project.layers`,
+ * ensuring a matching `AmMediaItem` exists in `project.media` and extending
+ * `scene.totalTime` if the new layer extends past the current scene duration.
+ */
+export function addMediaLayer(
+  project: AmProject,
+  options: AddMediaLayerOptions,
+): { project: AmProject; layerId: string } {
+  const layerId = generateUniqueLayerId(project);
+  const { width: sceneWidth, height: sceneHeight, totalTime: sceneTotalTime } = project.scene;
+
+  const rawStart =
+    options.startTimeMs !== undefined && Number.isFinite(options.startTimeMs)
+      ? options.startTimeMs
+      : 0;
+  const startTime = normalizeZero(Math.max(0, Math.round(rawStart)));
+
+  const hasDuration =
+    options.durationMs !== undefined &&
+    Number.isFinite(options.durationMs) &&
+    options.durationMs > 0;
+  const roundedDuration = hasDuration
+    ? Math.round(options.durationMs!)
+    : DEFAULT_NEW_LAYER_DURATION_MS;
+
+  let computedEnd: number;
+  if (hasDuration) {
+    if (sceneTotalTime > 0) {
+      const cap = Math.max(sceneTotalTime, startTime + DEFAULT_NEW_LAYER_DURATION_MS);
+      computedEnd = Math.min(cap, startTime + roundedDuration);
+    } else {
+      computedEnd = startTime + roundedDuration;
+    }
+  } else {
+    computedEnd = startTime + DEFAULT_NEW_LAYER_DURATION_MS;
+  }
+  const endTime = normalizeZero(Math.max(startTime + MIN_LAYER_DURATION_MS, computedEnd));
+
+  const hasMediaItem = project.media.some((item) => item.uri === options.uri);
+  let nextMedia = project.media;
+  if (!hasMediaItem) {
+    const fallbackType =
+      options.kind === 'image'
+        ? 'image/*'
+        : options.kind === 'video'
+          ? 'video/*'
+          : 'audio/*';
+    const mediaItem: AmMediaItem = {
+      uri: options.uri,
+      filename: options.fileName,
+      title: options.fileName,
+      type: options.mimeType ?? fallbackType,
+    };
+    if (options.width !== undefined && Number.isFinite(options.width) && options.width > 0) {
+      mediaItem.width = Math.round(options.width);
+    }
+    if (options.height !== undefined && Number.isFinite(options.height) && options.height > 0) {
+      mediaItem.height = Math.round(options.height);
+    }
+    if (hasDuration) {
+      mediaItem.duration = roundedDuration;
+    }
+    nextMedia = [...project.media, mediaItem];
+  }
+
+  const mediaOutTime = hasDuration ? roundedDuration : endTime - startTime;
+  let layer: AmLayer;
+
+  if (options.kind === 'audio') {
+    layer = {
+      tag: 'audio',
+      id: layerId,
+      label: options.fileName,
+      startTime,
+      endTime,
+      src: options.uri,
+      inTime: 0,
+      outTime: mediaOutTime,
+      speed: 1,
+      gain: staticKeyable<number>(1),
+      mediaFillMode: 'fill',
+      transform: createDefaultTransform({ x: 0, y: 0, z: 0 }),
+      effects: [],
+      effectIds: [],
+      edgeDecorations: [],
+      shapeProperties: {},
+    };
+  } else {
+    const halfExtents = fitMediaHalfExtents(
+      sceneWidth,
+      sceneHeight,
+      options.width,
+      options.height,
+    );
+    layer = {
+      tag: 'shape',
+      id: layerId,
+      label: options.fileName,
+      startTime,
+      endTime,
+      fillType: 'media',
+      ...(options.kind === 'image'
+        ? { fillImage: options.uri }
+        : {
+            fillVideo: options.uri,
+            inTime: 0,
+            outTime: mediaOutTime,
+            speed: 1,
+          }),
+      mediaFillMode: 'fill',
+      shapeType: '.rect',
+      shapeProperties: {
+        size: {
+          name: 'size',
+          type: 'vec2',
+          rawType: 'vec2',
+          value: halfExtents,
+          keyframes: [],
+          keyed: false,
+        },
+      },
+      transform: createDefaultTransform({
+        x: normalizeZero(sceneWidth / 2),
+        y: normalizeZero(sceneHeight / 2),
+        z: 0,
+      }),
+      effects: [],
+      effectIds: [],
+      edgeDecorations: [],
+    };
+  }
+
+  const nextScene: AmSceneMeta =
+    endTime > sceneTotalTime
+      ? {
+          ...project.scene,
+          totalTime: endTime,
+        }
+      : project.scene;
+
+  return {
+    project: {
+      ...project,
+      scene: nextScene,
+      media: nextMedia,
+      layers: [...project.layers, layer],
+    },
+    layerId,
+  };
+}
+
+/**
+ * Group one or more non-locked layers into a nested `<embedScene>` precomp layer,
+ * preserving their z-order, shifting member timelines relative to `groupStart`,
+ * copying referenced media items into the nested scene, and inserting the group
+ * at the highest z-index of the grouped members.
+ */
+export function createEmbedSceneGroup(
+  project: AmProject,
+  layerIds: readonly string[],
+  label?: string,
+): { project: AmProject; groupId: string } {
+  const requested = new Set(layerIds);
+  const selected: Array<{ layer: AmLayer; index: number }> = [];
+
+  for (let i = 0; i < project.layers.length; i++) {
+    const layer = project.layers[i]!;
+    if (requested.has(layer.id) && !layer.locked) {
+      selected.push({ layer, index: i });
+    }
+  }
+
+  if (selected.length === 0) {
+    return { project, groupId: '' };
+  }
+
+  const memberIdSet = new Set(selected.map((s) => s.layer.id));
+  const highestMemberIdx = selected[selected.length - 1]!.index;
+  const groupStart = normalizeZero(
+    selected.reduce((min, s) => Math.min(min, s.layer.startTime), Infinity),
+  );
+  const rawGroupEnd = selected.reduce((max, s) => Math.max(max, s.layer.endTime), -Infinity);
+  const groupEnd = normalizeZero(Math.max(groupStart + MIN_LAYER_DURATION_MS, rawGroupEnd));
+  const groupLabel = label && label.length > 0 ? label : 'Group';
+  const groupId = generateUniqueLayerId(project);
+
+  const nestedLayers: AmLayer[] = selected.map(({ layer }) => {
+    const cloned = structuredClone(layer);
+    cloned.startTime = normalizeZero(cloned.startTime - groupStart);
+    cloned.endTime = normalizeZero(cloned.endTime - groupStart);
+    if (cloned.parent !== undefined && !memberIdSet.has(cloned.parent)) {
+      delete cloned.parent;
+    }
+    return cloned;
+  });
+
+  const referencedUris = new Set<string>();
+  collectReferencedMediaUris(nestedLayers, referencedUris);
+  const nestedMedia: AmMediaItem[] = project.media
+    .filter((item) => referencedUris.has(item.uri))
+    .map((item) => structuredClone(item));
+
+  const nestedSceneMeta: AmSceneMeta = {
+    ...structuredClone(project.scene),
+    title: groupLabel,
+    totalTime: normalizeZero(groupEnd - groupStart),
+    bgcolor: '#00000000',
+    bgcolorRgba: { r: 0, g: 0, b: 0, a: 0 },
+  };
+
+  const nestedScene: AmProject = {
+    scene: nestedSceneMeta,
+    media: nestedMedia,
+    bookmarks: [],
+    layers: nestedLayers,
+  };
+
+  const groupLayer: AmLayer = {
+    tag: 'embedScene',
+    id: groupId,
+    label: groupLabel,
+    startTime: groupStart,
+    endTime: groupEnd,
+    fillType: 'intrinsic',
+    transform: createDefaultTransform({
+      x: normalizeZero(project.scene.width / 2),
+      y: normalizeZero(project.scene.height / 2),
+      z: 0,
+    }),
+    effects: [],
+    effectIds: [],
+    edgeDecorations: [],
+    shapeProperties: {},
+    nestedScene,
+  };
+
+  const nextLayers: AmLayer[] = [];
+  for (let i = 0; i < project.layers.length; i++) {
+    const layer = project.layers[i]!;
+    if (i === highestMemberIdx) {
+      nextLayers.push(groupLayer);
+      continue;
+    }
+    if (memberIdSet.has(layer.id)) {
+      continue;
+    }
+    if (layer.parent !== undefined && memberIdSet.has(layer.parent)) {
+      const { parent: _cleared, ...rest } = layer;
+      nextLayers.push(rest);
+    } else {
+      nextLayers.push(layer);
+    }
+  }
+
+  return {
+    project: {
+      ...project,
+      layers: nextLayers,
+    },
+    groupId,
+  };
+}
+
+/**
+ * Ungroup an `<embedScene>` layer by splicing its nested layers back into the parent
+ * scene at the group's z-index, shifting child timestamps by `group.startTime`,
+ * and merging any missing media items into `project.media`.
+ * Returns `project` unchanged if the group is missing, locked, or not an `<embedScene>`.
+ */
+export function ungroupEmbedScene(project: AmProject, groupId: string): AmProject {
+  const idx = project.layers.findIndex((l) => l.id === groupId);
+  if (idx === -1) {
+    return project;
+  }
+  const group = project.layers[idx]!;
+  if (group.tag !== 'embedScene' || !group.nestedScene || group.locked) {
+    return project;
+  }
+
+  const occupiedIds = new Set<string>();
+  for (const layer of project.layers) {
+    if (layer.id === groupId) continue;
+    if (layer.id) {
+      occupiedIds.add(layer.id);
+    }
+    if (layer.nestedScene) {
+      collectLayerIds(layer.nestedScene, occupiedIds);
+    }
+  }
+
+  const idRemap = new Map<string, string>();
+  const extractedLayers: AmLayer[] = group.nestedScene.layers.map((child) => {
+    const cloned = structuredClone(child);
+    cloned.startTime = normalizeZero(cloned.startTime + group.startTime);
+    cloned.endTime = normalizeZero(cloned.endTime + group.startTime);
+
+    if (cloned.id && occupiedIds.has(cloned.id)) {
+      let freshId = generateUniqueLayerId(project);
+      while (occupiedIds.has(freshId)) {
+        lastGeneratedLayerId += 1;
+        freshId = String(lastGeneratedLayerId);
+      }
+      idRemap.set(cloned.id, freshId);
+      cloned.id = freshId;
+    }
+    if (cloned.id) {
+      occupiedIds.add(cloned.id);
+    }
+    return cloned;
+  });
+
+  if (idRemap.size > 0) {
+    for (const layer of extractedLayers) {
+      if (layer.parent !== undefined && idRemap.has(layer.parent)) {
+        layer.parent = idRemap.get(layer.parent);
+      }
+    }
+  }
+
+  const existingUris = new Set(project.media.map((m) => m.uri));
+  const missingMedia = group.nestedScene.media
+    .filter((item) => !existingUris.has(item.uri))
+    .map((item) => structuredClone(item));
+  const nextMedia =
+    missingMedia.length > 0 ? [...project.media, ...missingMedia] : project.media;
+
+  const nextLayers: AmLayer[] = [];
+  for (let i = 0; i < project.layers.length; i++) {
+    if (i === idx) {
+      nextLayers.push(...extractedLayers);
+      continue;
+    }
+    const layer = project.layers[i]!;
+    if (layer.parent === groupId) {
+      const { parent: _cleared, ...rest } = layer;
+      nextLayers.push(rest);
+    } else {
+      nextLayers.push(layer);
+    }
+  }
+
+  return {
+    ...project,
+    media: nextMedia,
+    layers: nextLayers,
+  };
+}
+
+/**
+ * Resolve the nested `AmProject`, breadcrumb trail, and target `<embedScene>` layer
+ * at an arbitrary `path` of `<embedScene>` layer IDs.
+ * Returns `null` if any segment cannot be resolved to an `<embedScene>` with `nestedScene`.
+ */
+export function getSceneAtPath(
+  root: AmProject,
+  path: readonly string[],
+): { project: AmProject; breadcrumbs: SceneBreadcrumb[]; layer: AmLayer | null } | null {
+  const breadcrumbs: SceneBreadcrumb[] = [
+    {
+      layerId: null,
+      label: root.scene.title || 'Main Scene',
+    },
+  ];
+  let currentProject: AmProject = root;
+  let currentLayer: AmLayer | null = null;
+
+  for (const segId of path) {
+    const found = currentProject.layers.find((l) => l.id === segId);
+    if (!found || found.tag !== 'embedScene' || !found.nestedScene) {
+      return null;
+    }
+    breadcrumbs.push({
+      layerId: found.id,
+      label: found.label || found.nestedScene.scene.title || 'Group',
+    });
+    currentLayer = found;
+    currentProject = found.nestedScene;
+  }
+
+  return {
+    project: currentProject,
+    breadcrumbs,
+    layer: currentLayer,
+  };
+}
+
+/**
+ * Immutably apply `updater` to the `AmProject` located at `path` of `<embedScene>` IDs,
+ * rebuilding ancestor layers up to `root`. Returns `root` unchanged if the path is invalid
+ * or `updater` returns the same project reference.
+ */
+export function updateSceneAtPath(
+  root: AmProject,
+  path: readonly string[],
+  updater: (sub: AmProject) => AmProject,
+): AmProject {
+  if (path.length === 0) {
+    return updater(root);
+  }
+
+  const [headId, ...tail] = path;
+  const idx = root.layers.findIndex((l) => l.id === headId);
+  if (idx === -1) {
+    return root;
+  }
+  const target = root.layers[idx]!;
+  if (target.tag !== 'embedScene' || !target.nestedScene) {
+    return root;
+  }
+
+  const updatedNested = updateSceneAtPath(target.nestedScene, tail, updater);
+  if (updatedNested === target.nestedScene) {
+    return root;
+  }
+
+  const nextLayer: AmLayer = {
+    ...target,
+    nestedScene: updatedNested,
+  };
+  const nextLayers = [...root.layers];
+  nextLayers[idx] = nextLayer;
+  return {
+    ...root,
+    layers: nextLayers,
   };
 }

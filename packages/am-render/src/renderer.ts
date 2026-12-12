@@ -36,6 +36,7 @@ import {
 import type {
   AmSceneRenderer,
   AmSceneRendererOptions,
+  AudioWaveformData,
   EffectCatalog,
   EffectCatalogEntry,
   LayerRenderState,
@@ -347,6 +348,7 @@ export class WebGL2SceneRenderer implements AmSceneRenderer {
       onMediaFrameReady: triggerAsyncRerender,
     });
     this.audioEngine = new AmAudioEngine();
+    this.audioEngine.setOnAudioDecoded(options?.onAudioDecoded);
 
     this.handleContextLost = (event: Event): void => {
       event.preventDefault();
@@ -468,23 +470,163 @@ export class WebGL2SceneRenderer implements AmSceneRenderer {
     return this.mediaManager.getEntries();
   }
 
+  async registerImportedFont(
+    name: string,
+    data: ArrayBuffer | Uint8Array,
+  ): Promise<boolean> {
+    return this.textRasterizer.registerImportedFont(name, data);
+  }
+
+  getAudioWaveform(uri: string, bucketCount?: number): AudioWaveformData | null {
+    return this.audioEngine.getWaveform(uri, bucketCount);
+  }
+
+  async renderOfflineAudioMix(
+    totalTimeMs?: number,
+    sampleRate?: number,
+  ): Promise<AudioBuffer | null> {
+    if (!this.project) return null;
+    const resolvedTotalMs = totalTimeMs ?? this.project.scene.totalTime;
+    if (!Number.isFinite(resolvedTotalMs) || resolvedTotalMs <= 0) return null;
+
+    const { layers, evaluateGain } = this.collectFlattenedAudioLayers(this.project);
+    if (layers.length === 0) return null;
+
+    return this.audioEngine.renderOfflineMix(
+      layers,
+      resolvedTotalMs,
+      sampleRate,
+      evaluateGain,
+    );
+  }
+
+  private collectFlattenedAudioLayers(rootProject: AmProject): {
+    layers: AmLayer[];
+    evaluateGain: (layer: AmLayer, timeMs: number) => number;
+  } {
+    const layers: AmLayer[] = [];
+    const gainEvaluators = new Map<AmLayer, (hostTimeMs: number) => number>();
+
+    const walk = (
+      project: AmProject,
+      hostOriginMs: number,
+      nestedOriginMs: number,
+      cumulativeSpeed: number,
+      windowStartMs: number,
+      windowEndMs: number,
+      idPrefix: string,
+      depth: number,
+    ): void => {
+      for (const layer of project.layers) {
+        if (this.isLayerHidden(layer)) continue;
+
+        if (layer.tag === 'audio') {
+          if (!layer.src) continue;
+
+          if (depth === 0) {
+            const effectiveLayer = layer.hidden ? { ...layer, hidden: false } : layer;
+            layers.push(effectiveLayer);
+            gainEvaluators.set(effectiveLayer, (tMs) => {
+              if (!layer.gain) return 1;
+              const t = layerFractionalTime(layer, tMs);
+              return evaluateKeyable(layer.gain, t);
+            });
+            continue;
+          }
+
+          const rawHostStart =
+            hostOriginMs + (layer.startTime - nestedOriginMs) / cumulativeSpeed;
+          const rawHostEnd =
+            hostOriginMs + (layer.endTime - nestedOriginMs) / cumulativeSpeed;
+          const clampedStart = Math.max(windowStartMs, rawHostStart);
+          const clampedEnd = Math.min(windowEndMs, rawHostEnd);
+          if (clampedEnd <= clampedStart) continue;
+
+          const baseSpeed = Math.max(
+            0.01,
+            Number.isFinite(layer.speed) ? (layer.speed as number) : 1,
+          );
+          const effectiveSpeed = baseSpeed * cumulativeSpeed;
+          const skippedHostMs = Math.max(0, clampedStart - rawHostStart);
+          const adjustedInTime =
+            !layer.loop && skippedHostMs > 0
+              ? (layer.inTime ?? 0) + skippedHostMs * effectiveSpeed
+              : layer.inTime;
+
+          const flattened: AmLayer = {
+            ...layer,
+            id: `${idPrefix}${layer.id}`,
+            hidden: false,
+            startTime: clampedStart,
+            endTime: clampedEnd,
+            speed: effectiveSpeed,
+            inTime: adjustedInTime,
+          };
+
+          layers.push(flattened);
+          gainEvaluators.set(flattened, (hostTimeMs) => {
+            if (!layer.gain) return 1;
+            const nestedTimeMs =
+              (hostTimeMs - hostOriginMs) * cumulativeSpeed + nestedOriginMs;
+            const t = layerFractionalTime(layer, nestedTimeMs);
+            return evaluateKeyable(layer.gain, t);
+          });
+        } else if (
+          layer.tag === 'embedScene' &&
+          layer.nestedScene &&
+          depth < MAX_NESTED_DEPTH
+        ) {
+          const embedHostStart =
+            hostOriginMs + (layer.startTime - nestedOriginMs) / cumulativeSpeed;
+          const embedHostEnd =
+            hostOriginMs + (layer.endTime - nestedOriginMs) / cumulativeSpeed;
+          const nextWindowStart = Math.max(windowStartMs, embedHostStart);
+          const nextWindowEnd = Math.min(windowEndMs, embedHostEnd);
+          if (nextWindowEnd <= nextWindowStart) continue;
+
+          const embedSpeed = Math.max(
+            0.01,
+            Number.isFinite(layer.nestedSceneSpeedFactor)
+              ? (layer.nestedSceneSpeedFactor as number)
+              : 1,
+          );
+          const embedInTime = layer.inTime ?? 0;
+
+          walk(
+            layer.nestedScene,
+            embedHostStart,
+            embedInTime,
+            cumulativeSpeed * embedSpeed,
+            nextWindowStart,
+            nextWindowEnd,
+            `${idPrefix}${layer.id}::`,
+            depth + 1,
+          );
+        }
+      }
+    };
+
+    walk(rootProject, 0, 0, 1, -Infinity, Infinity, '', 0);
+
+    return {
+      layers,
+      evaluateGain: (layer, timeMs) => {
+        const fn = gainEvaluators.get(layer);
+        if (fn) return fn(timeMs);
+        if (!layer.gain) return 1;
+        const t = layerFractionalTime(layer, timeMs);
+        return evaluateKeyable(layer.gain, t);
+      },
+    };
+  }
+
   syncAudio(timeMs: number, playing: boolean, playbackRate = 1): void {
     if (!this.project) {
       this.audioEngine.sync([], timeMs, false, playbackRate);
       return;
     }
-    const audioLayers = this.project.layers.filter((l) => l.tag === 'audio');
-    this.audioEngine.sync(
-      audioLayers,
-      timeMs,
-      playing,
-      playbackRate,
-      (layer, tMs) => {
-        if (!layer.gain) return 1;
-        const t = layerFractionalTime(layer, tMs);
-        return evaluateKeyable(layer.gain, t);
-      },
-    );
+    const { layers, evaluateGain } = this.collectFlattenedAudioLayers(this.project);
+    this.audioEngine.sync(layers, timeMs, playing, playbackRate, evaluateGain);
   }
 
   setAudioMuted(muted: boolean): void {

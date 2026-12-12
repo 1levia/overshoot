@@ -33,6 +33,7 @@ import type {
 } from '@web-motion/am-render';
 import type {
   CurveEditorTarget,
+  CustomFontOption,
   NewLayerPreset,
   ProjectEditorActions,
   TransformPropName,
@@ -285,21 +286,47 @@ function formatShortEffectId(id: string): string {
   return last || id;
 }
 
-function matchFontPreset(fontUri: string): string {
+function extractFontNameParam(uri: string): string {
+  const match = uri.match(/(?:^|[?&])name=([^&]+)/i);
+  if (!match || !match[1]) return uri.trim();
+  try {
+    return decodeURIComponent(match[1].replace(/\+/g, ' ')).trim();
+  } catch {
+    return match[1].replace(/\+/g, ' ').trim();
+  }
+}
+
+function matchFontPreset(fontUri: string, customFonts?: readonly CustomFontOption[]): string {
   const raw = (fontUri || '').trim();
   if (!raw) return 'googlefonts?name=Roboto';
-  const match = raw.match(/(?:^|[?&])name=([^&]+)/i);
-  let family = raw;
-  if (match && match[1]) {
-    try {
-      family = decodeURIComponent(match[1].replace(/\+/g, ' '));
-    } catch {
-      family = match[1].replace(/\+/g, ' ');
+
+  if (customFonts && customFonts.length > 0) {
+    const exactCustom = customFonts.find((f) => f.amFontUri === raw);
+    if (exactCustom) return exactCustom.amFontUri;
+
+    const lowerRaw = raw.toLowerCase();
+    const ciCustom = customFonts.find((f) => f.amFontUri.toLowerCase() === lowerRaw);
+    if (ciCustom) return ciCustom.amFontUri;
+
+    if (/^imported\?/i.test(raw)) {
+      const targetName = extractFontNameParam(raw).toLowerCase();
+      const byName = customFonts.find(
+        (f) =>
+          extractFontNameParam(f.amFontUri).toLowerCase() === targetName ||
+          f.name.trim().toLowerCase() === targetName ||
+          f.fileName.trim().toLowerCase() === targetName,
+      );
+      if (byName) return byName.amFontUri;
     }
   }
-  const normalized = family.trim().toLowerCase();
-  const preset = GOOGLE_FONT_PRESETS.find((p) => p.family.toLowerCase() === normalized);
-  return preset ? preset.uri : '__custom__';
+
+  if (!/^imported\?/i.test(raw)) {
+    const normalized = extractFontNameParam(raw).toLowerCase();
+    const preset = GOOGLE_FONT_PRESETS.find((p) => p.family.toLowerCase() === normalized);
+    if (preset) return preset.uri;
+  }
+
+  return '__custom__';
 }
 
 function inferRawTypeFromCatalogParam(param: EffectParamDef): string {
@@ -804,9 +831,20 @@ export function LayerInspector({
   const [searchQuery, setSearchQuery] = useState('');
   const [expandedEffects, setExpandedEffects] = useState<Record<string, boolean>>({});
   const [scaleLocked, setScaleLocked] = useState(true);
+  const [copiedFxKey, setCopiedFxKey] = useState<string | null>(null);
 
   const prevSelectedLayerIdRef = useRef<string | null>(null);
   const prevEffectCountRef = useRef<number>(0);
+  const mediaInputRef = useRef<HTMLInputElement | null>(null);
+  const copiedFxTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copiedFxTimerRef.current !== null) {
+        window.clearTimeout(copiedFxTimerRef.current);
+      }
+    };
+  }, []);
 
   const catalogById = useMemo(() => {
     const map = new Map<string, EffectCatalogEntry>();
@@ -920,6 +958,29 @@ export function LayerInspector({
   }, [selectedLayer, project, layerT]);
 
   const canEdit = Boolean(editor);
+
+  const resolveEffectName = (effectId: string): string => {
+    const entry = catalogById.get(effectId);
+    return (
+      (entry?.name && entry.name.toLowerCase() !== 'name' ? entry.name : null) ||
+      formatShortEffectId(effectId)
+    );
+  };
+
+  const copiedEffect = editor?.copiedEffect ?? null;
+  const copiedEffectName = copiedEffect ? resolveEffectName(copiedEffect.id) : null;
+
+  const handleCopyEffect = (effect: AmEffect, fxKey: string) => {
+    editor?.copyEffect?.(effect);
+    setCopiedFxKey(fxKey);
+    if (copiedFxTimerRef.current !== null) {
+      window.clearTimeout(copiedFxTimerRef.current);
+    }
+    copiedFxTimerRef.current = window.setTimeout(() => {
+      setCopiedFxKey(null);
+      copiedFxTimerRef.current = null;
+    }, 1200);
+  };
 
   const toggleEffectExpanded = (key: string) => {
     setExpandedEffects((prev) => ({
@@ -1328,12 +1389,26 @@ export function LayerInspector({
         <>
           {project && (
             <>
-              <div className="wme-add-bar" role="toolbar" aria-label="Add layer">
+              <div
+                className="wme-add-bar"
+                role="toolbar"
+                aria-label="Add layer"
+                style={
+                  editor?.addMediaFilesAsLayers
+                    ? { gridTemplateColumns: 'repeat(6, minmax(0, 1fr))', gap: 3 }
+                    : undefined
+                }
+              >
                 {NEW_LAYER_BUTTONS.map((item) => (
                   <button
                     key={item.preset}
                     type="button"
                     className="wme-add-btn"
+                    style={
+                      editor?.addMediaFilesAsLayers
+                        ? { fontSize: 10, padding: '0 2px' }
+                        : undefined
+                    }
                     disabled={!canEdit}
                     title={item.title}
                     onClick={() => editor?.addLayer(item.preset)}
@@ -1341,7 +1416,35 @@ export function LayerInspector({
                     {item.label}
                   </button>
                 ))}
+                {editor?.addMediaFilesAsLayers && (
+                  <button
+                    type="button"
+                    className="wme-add-btn"
+                    style={{ fontSize: 10, padding: '0 2px' }}
+                    disabled={!canEdit}
+                    title="Upload image, video, or audio files as new layers"
+                    onClick={() => mediaInputRef.current?.click()}
+                  >
+                    + Media
+                  </button>
+                )}
               </div>
+              {editor?.addMediaFilesAsLayers && (
+                <input
+                  ref={mediaInputRef}
+                  type="file"
+                  multiple
+                  accept="image/*,video/*,audio/*"
+                  className="wm-hidden-input"
+                  onChange={(e) => {
+                    const files = e.target.files ? Array.from(e.target.files) : [];
+                    e.target.value = '';
+                    if (files.length > 0) {
+                      void editor.addMediaFilesAsLayers?.(files);
+                    }
+                  }}
+                />
+              )}
 
               <div className="wm-layer-toolbar">
                 <input
@@ -1389,6 +1492,10 @@ export function LayerInspector({
                       className={`wm-layer-row ${activeNow ? 'is-active-now' : ''} ${selected ? 'is-selected' : ''} ${hidden ? 'is-hidden' : ''}`}
                       onClick={() => onSelectLayer(layer.id)}
                       onDoubleClick={() => {
+                        if (layer.tag === 'embedScene' && editor?.enterEmbedScene) {
+                          editor.enterEmbedScene(layer.id);
+                          return;
+                        }
                         onSelectLayer(layer.id);
                         setActiveTab('inspector');
                       }}
@@ -1403,6 +1510,7 @@ export function LayerInspector({
                             e.stopPropagation();
                             onToggleVisibility(layer);
                           }}
+                          onDoubleClick={(e) => e.stopPropagation()}
                         >
                           {hidden ? (
                             <svg
@@ -1449,7 +1557,11 @@ export function LayerInspector({
                         </span>
 
                         {canEdit && (
-                          <div className="wme-layer-actions" onClick={(e) => e.stopPropagation()}>
+                          <div
+                            className="wme-layer-actions"
+                            onClick={(e) => e.stopPropagation()}
+                            onDoubleClick={(e) => e.stopPropagation()}
+                          >
                             <button
                               type="button"
                               className="wme-mini-btn"
@@ -1500,6 +1612,32 @@ export function LayerInspector({
                         {layer.clippingMask && <span className="wm-chip wm-chip-blend">mask</span>}
                         {fxCount > 0 && <span className="wm-chip wm-chip-fx">{fxCount} fx</span>}
                         {layer.parent && <span className="wm-chip">↳ #{layer.parent}</span>}
+                        {layer.tag === 'embedScene' && layer.nestedScene && (
+                          <span className="wm-chip">{layer.nestedScene.layers.length} layers</span>
+                        )}
+                        {layer.tag === 'embedScene' && editor?.enterEmbedScene && (
+                          <button
+                            type="button"
+                            className="wme-mini-btn is-active"
+                            style={{
+                              marginLeft: 'auto',
+                              height: 18,
+                              padding: '0 6px',
+                              fontSize: 10,
+                              fontWeight: 600,
+                              gap: 3,
+                            }}
+                            title="Open embedded group scene (or double-click row)"
+                            aria-label={`Open group ${layer.label || layer.id}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              editor.enterEmbedScene?.(layer.id);
+                            }}
+                            onDoubleClick={(e) => e.stopPropagation()}
+                          >
+                            ↳ Open
+                          </button>
+                        )}
                       </div>
                     </li>
                   );
@@ -1581,6 +1719,45 @@ export function LayerInspector({
                   >
                     Duplicate
                   </button>
+                  {selectedLayer.tag === 'embedScene' ? (
+                    <>
+                      {editor?.enterEmbedScene && (
+                        <button
+                          type="button"
+                          className="wm-btn wm-btn-sm wm-btn-accent-outline"
+                          disabled={!canEdit}
+                          title="Open and edit layers inside this group"
+                          onClick={() => editor.enterEmbedScene?.(selectedLayer.id)}
+                        >
+                          Edit Group
+                        </button>
+                      )}
+                      {editor?.ungroupEmbedScene && (
+                        <button
+                          type="button"
+                          className="wm-btn wm-btn-sm"
+                          disabled={!canEdit || Boolean(selectedLayer.locked)}
+                          title="Ungroup layers back into the parent scene"
+                          onClick={() => editor.ungroupEmbedScene?.(selectedLayer.id)}
+                        >
+                          Ungroup
+                        </button>
+                      )}
+                    </>
+                  ) : (
+                    !selectedLayer.locked &&
+                    editor?.groupLayers && (
+                      <button
+                        type="button"
+                        className="wm-btn wm-btn-sm"
+                        disabled={!canEdit}
+                        title="Group this layer into an embedded scene"
+                        onClick={() => editor.groupLayers?.([selectedLayer.id])}
+                      >
+                        Group
+                      </button>
+                    )
+                  )}
                   <button
                     type="button"
                     className="wm-btn wm-btn-sm wm-btn-danger"
@@ -1766,7 +1943,7 @@ export function LayerInspector({
                       wrapWidth: 0,
                       align: 'center' as AmTextAlign,
                     };
-                    const activeFontPreset = matchFontPreset(textData.font);
+                    const activeFontPreset = matchFontPreset(textData.font, editor?.customFonts);
 
                     return (
                       <div className="wme-prop-stack">
@@ -1834,26 +2011,57 @@ export function LayerInspector({
                           <label className="wme-field-label" htmlFor="wme-font-preset">
                             Font Family
                           </label>
-                          <select
-                            id="wme-font-preset"
-                            className="wme-select"
-                            disabled={!canEdit}
-                            value={activeFontPreset}
-                            onChange={(e) => {
-                              if (e.target.value !== '__custom__') {
-                                editor?.updateLayerText(selectedLayer.id, {
-                                  font: e.target.value,
-                                });
-                              }
-                            }}
-                          >
-                            {GOOGLE_FONT_PRESETS.map((fp) => (
-                              <option key={fp.uri} value={fp.uri}>
-                                {fp.label}
-                              </option>
-                            ))}
-                            <option value="__custom__">Custom Font URI…</option>
-                          </select>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                            <select
+                              id="wme-font-preset"
+                              className="wme-select"
+                              style={{ flex: 1, minWidth: 0 }}
+                              disabled={!canEdit}
+                              value={activeFontPreset}
+                              onChange={(e) => {
+                                if (e.target.value !== '__custom__') {
+                                  editor?.updateLayerText(selectedLayer.id, {
+                                    font: e.target.value,
+                                  });
+                                }
+                              }}
+                            >
+                              {editor?.customFonts && editor.customFonts.length > 0 && (
+                                <optgroup label="Custom Fonts">
+                                  {editor.customFonts.map((font) => (
+                                    <option key={font.id} value={font.amFontUri}>
+                                      {font.name}
+                                    </option>
+                                  ))}
+                                </optgroup>
+                              )}
+                              <optgroup label="Google Fonts">
+                                {GOOGLE_FONT_PRESETS.map((fp) => (
+                                  <option key={fp.uri} value={fp.uri}>
+                                    {fp.label}
+                                  </option>
+                                ))}
+                              </optgroup>
+                              <option value="__custom__">Custom Font URI…</option>
+                            </select>
+                            {editor?.openFontManager && (
+                              <button
+                                type="button"
+                                className="wm-btn wm-btn-sm"
+                                style={{
+                                  height: 26,
+                                  padding: '0 7px',
+                                  fontSize: 10.5,
+                                  flexShrink: 0,
+                                }}
+                                disabled={!canEdit}
+                                title="Upload or manage custom font files"
+                                onClick={() => editor.openFontManager?.()}
+                              >
+                                Upload Font
+                              </button>
+                            )}
+                          </div>
                         </div>
 
                         <div className="wme-field">
@@ -2517,11 +2725,31 @@ export function LayerInspector({
                         Toggle
                       </button>
                     )}
+                    {editor?.pasteEffect && (
+                      <button
+                        type="button"
+                        className={`wm-btn wm-btn-sm ${copiedEffect ? 'wm-btn-cyan' : 'wm-btn-ghost'}`}
+                        style={{ height: 22, padding: '0 6px', fontSize: 10.5 }}
+                        disabled={!canEdit || !copiedEffect || Boolean(selectedLayer.locked)}
+                        title={
+                          selectedLayer.locked
+                            ? copiedEffectName
+                              ? `Layer is locked — cannot paste "${copiedEffectName}"`
+                              : 'Layer is locked'
+                            : copiedEffectName
+                              ? `Paste "${copiedEffectName}"`
+                              : 'Copy an effect first to paste'
+                        }
+                        onClick={() => editor.pasteEffect?.(selectedLayer.id)}
+                      >
+                        Paste FX
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="wm-btn wm-btn-sm wm-btn-accent-outline"
                       style={{ height: 22, padding: '0 7px', fontSize: 10.5 }}
-                      disabled={!canEdit}
+                      disabled={!canEdit || Boolean(selectedLayer.locked)}
                       onClick={() => editor?.openAddEffectModal(selectedLayer.id)}
                     >
                       + Add Effect
@@ -2539,10 +2767,7 @@ export function LayerInspector({
                       const key = `${selectedLayer.id}:${fxIdx}:${effect.id}`;
                       const isOpen = Boolean(expandedEffects[key]);
                       const catalogEntry = catalogById.get(effect.id);
-                      const friendlyName =
-                        (catalogEntry?.name && catalogEntry.name.toLowerCase() !== 'name'
-                          ? catalogEntry.name
-                          : null) || formatShortEffectId(effect.id);
+                      const friendlyName = resolveEffectName(effect.id);
 
                       const xmlProps = getEffectProperties(effect);
                       const xmlPropMap = new Map<string, AmProperty>();
@@ -2642,6 +2867,32 @@ export function LayerInspector({
                                   </svg>
                                 )}
                               </button>
+
+                              {editor?.copyEffect && (
+                                <button
+                                  type="button"
+                                  className={`wme-mini-btn ${copiedFxKey === key ? 'is-active' : ''}`}
+                                  disabled={!canEdit}
+                                  title="Copy effect (including keyframes)"
+                                  aria-label={`Copy ${friendlyName} effect`}
+                                  onClick={() => handleCopyEffect(effect, key)}
+                                >
+                                  <svg
+                                    width="12"
+                                    height="12"
+                                    viewBox="0 0 24 24"
+                                    fill="none"
+                                    stroke="currentColor"
+                                    strokeWidth="2"
+                                    strokeLinecap="round"
+                                    strokeLinejoin="round"
+                                    aria-hidden="true"
+                                  >
+                                    <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
+                                    <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                                  </svg>
+                                </button>
+                              )}
 
                               <button
                                 type="button"

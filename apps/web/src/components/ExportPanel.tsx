@@ -1,6 +1,12 @@
 import { useEffect, useRef, useState, type RefObject } from 'react';
 import type { AmProject } from '@web-motion/am-core';
 import type { AmSceneRenderer } from '@web-motion/am-render';
+import {
+  computeScaledDimensions,
+  exportProjectToMp4,
+  isWebCodecsMp4Supported,
+  type Mp4ExportProgress,
+} from '../export/mp4Exporter.js';
 
 export interface ExportPanelProps {
   open: boolean;
@@ -14,6 +20,81 @@ export interface ExportPanelProps {
   onRecordingChange: (recording: boolean) => void;
   onSeek: (timeMs: number) => void;
   onSerializeXml?: (project: AmProject) => string;
+}
+
+type ResolutionPreset = 'original' | '1080' | '720' | '540';
+type FpsPreset = 'project' | '60' | '30' | '24';
+type QualityPreset = 'high' | 'standard' | 'compact';
+
+const RESOLUTION_PRESETS: ReadonlyArray<{
+  value: ResolutionPreset;
+  label: string;
+  maxShortSide: number | null;
+}> = [
+  { value: 'original', label: 'Original', maxShortSide: null },
+  { value: '1080', label: '1080p', maxShortSide: 1080 },
+  { value: '720', label: '720p', maxShortSide: 720 },
+  { value: '540', label: '540p', maxShortSide: 540 },
+];
+
+const QUALITY_PRESETS: Record<
+  QualityPreset,
+  { label: string; bitrate: number; mbpsLabel: string }
+> = {
+  high: { label: 'High (12 Mbps)', bitrate: 12_000_000, mbpsLabel: '12 Mbps' },
+  standard: { label: 'Standard (8 Mbps)', bitrate: 8_000_000, mbpsLabel: '8 Mbps' },
+  compact: { label: 'Compact (4 Mbps)', bitrate: 4_000_000, mbpsLabel: '4 Mbps' },
+};
+
+function getMaxShortSide(preset: ResolutionPreset): number | null {
+  switch (preset) {
+    case '1080':
+      return 1080;
+    case '720':
+      return 720;
+    case '540':
+      return 540;
+    case 'original':
+    default:
+      return null;
+  }
+}
+
+function formatEtaShort(etaMs: number | null): string | null {
+  if (etaMs === null || !Number.isFinite(etaMs) || etaMs < 0) return null;
+  const totalSec = Math.max(0, Math.ceil(etaMs / 1000));
+  if (totalSec < 60) return `${totalSec}s`;
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return `${mins}m ${secs}s`;
+}
+
+function formatElapsedTime(elapsedMs: number): string {
+  if (!Number.isFinite(elapsedMs) || elapsedMs < 0) return '0.0s';
+  if (elapsedMs < 60_000) return `${(elapsedMs / 1000).toFixed(1)}s`;
+  const mins = Math.floor(elapsedMs / 60_000);
+  const secs = ((elapsedMs % 60_000) / 1000).toFixed(1);
+  return `${mins}m ${secs}s`;
+}
+
+function formatMp4PhaseLabel(progress: Mp4ExportProgress | null): string {
+  if (!progress) return 'Preparing…';
+  switch (progress.phase) {
+    case 'preparing':
+      return 'Preparing…';
+    case 'video': {
+      const pct = Math.round(progress.percent);
+      const eta = formatEtaShort(progress.etaMs);
+      const base = `Rendering Frame ${progress.frame} / ${progress.totalFrames} (${pct}%)`;
+      return eta !== null ? `${base} · ETA ${eta}` : base;
+    }
+    case 'audio':
+      return 'Encoding AAC Audio…';
+    case 'muxing':
+      return 'Muxing MP4…';
+    case 'done':
+      return 'Muxing MP4…';
+  }
 }
 
 function makeSafeSlug(name: string): string {
@@ -66,6 +147,13 @@ export function ExportPanel({
   onSeek,
   onSerializeXml,
 }: ExportPanelProps) {
+  const [resolutionPreset, setResolutionPreset] = useState<ResolutionPreset>('original');
+  const [fpsPreset, setFpsPreset] = useState<FpsPreset>('project');
+  const [qualityPreset, setQualityPreset] = useState<QualityPreset>('standard');
+  const [includeAudio, setIncludeAudio] = useState(true);
+  const [isExportingMp4, setIsExportingMp4] = useState(false);
+  const [mp4Progress, setMp4Progress] = useState<Mp4ExportProgress | null>(null);
+
   const [isRecording, setIsRecording] = useState(false);
   const [progress, setProgress] = useState(0);
   const [recordTimeMs, setRecordTimeMs] = useState(0);
@@ -76,6 +164,8 @@ export function ExportPanel({
   const recorderRef = useRef<MediaRecorder | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const cancelledRef = useRef(false);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const mountedRef = useRef(true);
 
   const cleanupRecording = () => {
     if (rafIdRef.current !== null) {
@@ -92,8 +182,14 @@ export function ExportPanel({
   };
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       cancelledRef.current = true;
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort();
+        abortControllerRef.current = null;
+      }
       if (recorderRef.current && recorderRef.current.state !== 'inactive') {
         try {
           recorderRef.current.stop();
@@ -108,12 +204,142 @@ export function ExportPanel({
 
   if (!open) return null;
 
+  const isExporting = isExportingMp4 || isRecording;
+  const webCodecsSupported = isWebCodecsMp4Supported();
   const baseName = makeSafeSlug(project?.scene.title || fileName || 'web-motion');
   const fps = project?.scene.fps && project.scene.fps > 0 ? project.scene.fps : 60;
   const totalTime = project?.scene.totalTime && project.scene.totalTime > 0 ? project.scene.totalTime : 0;
   const currentFrame = Math.max(0, Math.floor((currentTimeMs / 1000) * fps));
 
+  const resolvedFps = fpsPreset === 'project' ? fps : Number(fpsPreset);
+  const selectedDims = project
+    ? computeScaledDimensions(
+        project.scene.width,
+        project.scene.height,
+        getMaxShortSide(resolutionPreset),
+      )
+    : null;
+  const resolutionOptions = RESOLUTION_PRESETS.map((preset) => {
+    if (!project) {
+      return { value: preset.value, label: preset.label };
+    }
+    const dims = computeScaledDimensions(
+      project.scene.width,
+      project.scene.height,
+      preset.maxShortSide,
+    );
+    return {
+      value: preset.value,
+      label: `${preset.label} (${dims.width}×${dims.height})`,
+    };
+  });
+  const estimatedMp4Frames =
+    totalTime > 0 ? Math.max(1, Math.ceil((totalTime / 1000) * resolvedFps)) : 0;
+
+  const handleCancelMp4Export = () => {
+    abortControllerRef.current?.abort();
+  };
+
+  const handleExportMp4 = async () => {
+    if (isExporting) return;
+    setErrorMessage('');
+    setStatusMessage('');
+
+    const canvas = canvasRef.current;
+    const renderer = rendererRef.current;
+    if (!canvas || !renderer || !project || totalTime <= 0) {
+      setErrorMessage('Load a project with a positive duration to export MP4 video.');
+      return;
+    }
+    if (!webCodecsSupported) {
+      setErrorMessage(
+        'WebCodecs MP4 export is not supported in this browser. Use the WebM fallback below.',
+      );
+      return;
+    }
+
+    const restoreTimeMs = currentTimeMs;
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
+    const dims = computeScaledDimensions(
+      project.scene.width,
+      project.scene.height,
+      getMaxShortSide(resolutionPreset),
+    );
+    const targetFps = fpsPreset === 'project' ? fps : Number(fpsPreset);
+    const videoBitrate = QUALITY_PRESETS[qualityPreset].bitrate;
+
+    setIsExportingMp4(true);
+    setMp4Progress({
+      phase: 'preparing',
+      frame: 0,
+      totalFrames: Math.max(1, Math.ceil((totalTime / 1000) * targetFps)),
+      percent: 0,
+      elapsedMs: 0,
+      etaMs: null,
+      message: 'Preparing…',
+    });
+    onRecordingChange(true);
+
+    try {
+      const result = await exportProjectToMp4({
+        project,
+        canvas,
+        renderer,
+        width: dims.width,
+        height: dims.height,
+        fps: targetFps,
+        videoBitrate,
+        includeAudio,
+        signal: controller.signal,
+        onProgress: (nextProgress) => {
+          if (mountedRef.current) {
+            setMp4Progress(nextProgress);
+          }
+        },
+      });
+
+      if (!mountedRef.current) return;
+
+      const outName = `${baseName}.mp4`;
+      triggerBlobDownload(result.blob, outName);
+
+      const sizeMb = (result.blob.size / (1024 * 1024)).toFixed(2);
+      const audioLabel = result.hasAudio ? 'with AAC audio' : 'video only';
+      const elapsedLabel = formatElapsedTime(result.elapsedMs);
+      setStatusMessage(
+        `Exported ${outName} (${sizeMb} MB · ${result.videoCodec} · ${result.width}×${result.height} @ ${result.fps} fps · ${audioLabel} · ${elapsedLabel}).`,
+      );
+    } catch (err) {
+      if (!mountedRef.current) return;
+      const isAbort =
+        controller.signal.aborted || (err instanceof Error && err.name === 'AbortError');
+      if (isAbort) {
+        setStatusMessage('MP4 export cancelled.');
+      } else {
+        setErrorMessage(err instanceof Error ? err.message : 'Failed to export MP4 video.');
+      }
+    } finally {
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
+      if (mountedRef.current) {
+        setIsExportingMp4(false);
+        setMp4Progress(null);
+      }
+      onRecordingChange(false);
+      try {
+        renderer.renderFrame(restoreTimeMs);
+      } catch {
+        // ignore preview restore errors
+      }
+      onSeek(restoreTimeMs);
+    }
+  };
+
   const handleSnapshotPng = () => {
+    if (isExporting) return;
     setErrorMessage('');
     const canvas = canvasRef.current;
     const renderer = rendererRef.current;
@@ -154,6 +380,7 @@ export function ExportPanel({
   };
 
   const handleRecordWebm = () => {
+    if (isExporting) return;
     setErrorMessage('');
     setStatusMessage('');
 
@@ -249,6 +476,7 @@ export function ExportPanel({
   };
 
   const handleSaveXml = () => {
+    if (isExporting) return;
     setErrorMessage('');
     if (!project) {
       setErrorMessage('Load a project before exporting XML.');
@@ -265,6 +493,15 @@ export function ExportPanel({
     setStatusMessage(`Saved XML project (${outName}).`);
   };
 
+  const mp4ControlsDisabled = isExporting || !webCodecsSupported;
+  const mp4SelectStyle = {
+    width: '100%',
+    background: 'var(--bg-root)',
+    opacity: mp4ControlsDisabled ? 0.5 : 1,
+    cursor: mp4ControlsDisabled ? 'not-allowed' : 'pointer',
+  } as const;
+  const mp4Percent = Math.min(100, Math.max(0, mp4Progress?.percent ?? 0));
+
   return (
     <div
       className="wm-modal-backdrop"
@@ -272,10 +509,14 @@ export function ExportPanel({
       aria-modal="true"
       aria-label="Export Project"
       onClick={() => {
-        if (!isRecording) onClose();
+        if (!isExporting) onClose();
       }}
     >
-      <div className="wm-modal wm-modal-sm" onClick={(e) => e.stopPropagation()}>
+      <div
+        className="wm-modal wm-modal-sm"
+        style={{ width: 'min(540px, 100%)' }}
+        onClick={(e) => e.stopPropagation()}
+      >
         <div className="wm-modal-header">
           <div className="wm-modal-title-group">
             <h3>Export</h3>
@@ -288,7 +529,7 @@ export function ExportPanel({
           <button
             type="button"
             className="wm-icon-btn"
-            disabled={isRecording}
+            disabled={isExporting}
             onClick={onClose}
             aria-label="Close export panel"
           >
@@ -310,6 +551,245 @@ export function ExportPanel({
         </div>
 
         <div className="wm-modal-body">
+          {/* Featured Primary Card: Export MP4 Video (Frame-Accurate WebCodecs) */}
+          <div
+            className="wm-export-card"
+            style={{
+              borderColor: 'rgba(20, 216, 163, 0.35)',
+              background:
+                'linear-gradient(180deg, rgba(20, 216, 163, 0.08) 0%, var(--bg-elevated) 55%)',
+            }}
+          >
+            <div className="wm-export-card-top">
+              <div>
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '7px',
+                    flexWrap: 'wrap',
+                    marginBottom: '3px',
+                  }}
+                >
+                  <h4 style={{ margin: 0 }}>Export MP4 Video</h4>
+                  <span className="wm-status-badge status-linked">Frame-Accurate WebCodecs</span>
+                </div>
+                <p>
+                  Offline H.264 MP4 render (
+                  <span className="wm-mono">
+                    {selectedDims ? `${selectedDims.width}×${selectedDims.height}` : '—'}
+                  </span>{' '}
+                  · <span className="wm-mono">{resolvedFps} fps</span> ·{' '}
+                  <span className="wm-mono">{QUALITY_PRESETS[qualityPreset].mbpsLabel}</span>) with
+                  deterministic frame stepping and optional AAC audio.
+                </p>
+              </div>
+              {isExportingMp4 ? (
+                <button
+                  type="button"
+                  className="wm-btn wm-btn-danger"
+                  onClick={handleCancelMp4Export}
+                >
+                  Cancel
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="wm-btn wm-btn-primary"
+                  disabled={!project || totalTime <= 0 || isExporting || !webCodecsSupported}
+                  onClick={() => void handleExportMp4()}
+                >
+                  Export MP4
+                </button>
+              )}
+            </div>
+
+            {/* Compact MP4 export settings */}
+            <div
+              style={{
+                display: 'flex',
+                flexWrap: 'wrap',
+                gap: '8px',
+                alignItems: 'flex-end',
+              }}
+            >
+              <label
+                style={{
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '3px',
+                  flex: '1.35 1 155px',
+                  minWidth: 0,
+                }}
+              >
+                <span
+                  style={{
+                    fontSize: '10.5px',
+                    fontWeight: 600,
+                    color: 'var(--text-secondary)',
+                    letterSpacing: '0.02em',
+                  }}
+                >
+                  Resolution
+                </span>
+                <select
+                  className="wm-speed-select"
+                  style={mp4SelectStyle}
+                  aria-label="MP4 resolution preset"
+                  value={resolutionPreset}
+                  disabled={mp4ControlsDisabled}
+                  onChange={(e) => setResolutionPreset(e.target.value as ResolutionPreset)}
+                >
+                  {resolutionOptions.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label
+                style={{
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '3px',
+                  flex: '0.9 1 105px',
+                  minWidth: 0,
+                }}
+              >
+                <span
+                  style={{
+                    fontSize: '10.5px',
+                    fontWeight: 600,
+                    color: 'var(--text-secondary)',
+                    letterSpacing: '0.02em',
+                  }}
+                >
+                  FPS
+                </span>
+                <select
+                  className="wm-speed-select"
+                  style={mp4SelectStyle}
+                  aria-label="MP4 frame rate"
+                  value={fpsPreset}
+                  disabled={mp4ControlsDisabled}
+                  onChange={(e) => setFpsPreset(e.target.value as FpsPreset)}
+                >
+                  <option value="project">{project ? `Project (${fps} fps)` : 'Project FPS'}</option>
+                  <option value="60">60 fps</option>
+                  <option value="30">30 fps</option>
+                  <option value="24">24 fps</option>
+                </select>
+              </label>
+
+              <label
+                style={{
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '3px',
+                  flex: '1.1 1 130px',
+                  minWidth: 0,
+                }}
+              >
+                <span
+                  style={{
+                    fontSize: '10.5px',
+                    fontWeight: 600,
+                    color: 'var(--text-secondary)',
+                    letterSpacing: '0.02em',
+                  }}
+                >
+                  Quality
+                </span>
+                <select
+                  className="wm-speed-select"
+                  style={mp4SelectStyle}
+                  aria-label="MP4 quality bitrate"
+                  value={qualityPreset}
+                  disabled={mp4ControlsDisabled}
+                  onChange={(e) => setQualityPreset(e.target.value as QualityPreset)}
+                >
+                  <option value="high">{QUALITY_PRESETS.high.label}</option>
+                  <option value="standard">{QUALITY_PRESETS.standard.label}</option>
+                  <option value="compact">{QUALITY_PRESETS.compact.label}</option>
+                </select>
+              </label>
+            </div>
+
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                flexWrap: 'wrap',
+                gap: '8px',
+              }}
+            >
+              <label
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '7px',
+                  fontSize: '11.5px',
+                  color: mp4ControlsDisabled ? 'var(--text-muted)' : 'var(--text-secondary)',
+                  cursor: mp4ControlsDisabled ? 'not-allowed' : 'pointer',
+                  userSelect: 'none',
+                }}
+              >
+                <input
+                  type="checkbox"
+                  checked={includeAudio}
+                  disabled={mp4ControlsDisabled}
+                  onChange={(e) => setIncludeAudio(e.target.checked)}
+                  style={{
+                    accentColor: 'var(--accent)',
+                    width: '13px',
+                    height: '13px',
+                    margin: 0,
+                    cursor: mp4ControlsDisabled ? 'not-allowed' : 'pointer',
+                  }}
+                />
+                <span>Include Audio (AAC)</span>
+              </label>
+
+              {project && totalTime > 0 && (
+                <span className="wm-mono" style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
+                  {estimatedMp4Frames} frames · {(totalTime / 1000).toFixed(2)}s
+                </span>
+              )}
+            </div>
+
+            {!webCodecsSupported && (
+              <div
+                style={{
+                  padding: '8px 10px',
+                  borderRadius: '6px',
+                  background: 'var(--amber-dim)',
+                  border: '1px solid rgba(245, 158, 11, 0.32)',
+                  color: '#fcd34d',
+                  fontSize: '11.5px',
+                  lineHeight: 1.4,
+                }}
+              >
+                WebCodecs MP4 export requires <span className="wm-mono">VideoEncoder</span> support
+                (available in Chromium/Chrome, Edge, and Safari 16.4+). Use the{' '}
+                <strong>Record WebM Video (MediaRecorder fallback)</strong> card below instead.
+              </div>
+            )}
+
+            {isExportingMp4 && (
+              <div className="wm-progress-wrap">
+                <div className="wm-progress-track">
+                  <div className="wm-progress-fill" style={{ width: `${mp4Percent.toFixed(1)}%` }} />
+                </div>
+                <div className="wm-progress-meta wm-mono">
+                  <span>{formatMp4PhaseLabel(mp4Progress)}</span>
+                  <span>{formatElapsedTime(mp4Progress?.elapsedMs ?? 0)}</span>
+                </div>
+              </div>
+            )}
+          </div>
+
           {/* Snapshot PNG */}
           <div className="wm-export-card">
             <div className="wm-export-card-top">
@@ -323,7 +803,7 @@ export function ExportPanel({
               <button
                 type="button"
                 className="wm-btn wm-btn-accent-outline"
-                disabled={!project || isRecording}
+                disabled={!project || isExporting}
                 onClick={handleSnapshotPng}
               >
                 Save PNG
@@ -331,11 +811,11 @@ export function ExportPanel({
             </div>
           </div>
 
-          {/* Record WebM Video */}
+          {/* Record WebM Video (MediaRecorder fallback) */}
           <div className="wm-export-card">
             <div className="wm-export-card-top">
               <div>
-                <h4>Record WebM Video</h4>
+                <h4>Record WebM Video (MediaRecorder fallback)</h4>
                 <p>
                   Captures <span className="wm-mono">canvas.captureStream({fps})</span> from{' '}
                   <span className="wm-mono">0ms</span> to{' '}
@@ -353,8 +833,8 @@ export function ExportPanel({
               ) : (
                 <button
                   type="button"
-                  className="wm-btn wm-btn-primary"
-                  disabled={!project || totalTime <= 0}
+                  className="wm-btn wm-btn-cyan"
+                  disabled={!project || totalTime <= 0 || isExporting}
                   onClick={handleRecordWebm}
                 >
                   Record WebM
@@ -391,7 +871,7 @@ export function ExportPanel({
               <button
                 type="button"
                 className="wm-btn"
-                disabled={!project || (!onSerializeXml && !rawXml) || isRecording}
+                disabled={!project || (!onSerializeXml && !rawXml) || isExporting}
                 onClick={handleSaveXml}
               >
                 Save XML

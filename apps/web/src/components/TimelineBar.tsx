@@ -3,6 +3,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type ChangeEvent,
   type MouseEvent as ReactMouseEvent,
   type PointerEvent,
 } from 'react';
@@ -29,6 +30,8 @@ export interface TimelineBarProps {
   onToggleMute: () => void;
   onSelectLayer: (layerId: string) => void;
   editor?: ProjectEditorActions;
+  getAudioWaveform?: (uri: string, bucketCount?: number) => { peaks: Float32Array; durationSec: number } | null;
+  waveformRevision?: number;
 }
 
 const SPEED_OPTIONS = [0.25, 0.5, 1, 2] as const;
@@ -37,6 +40,8 @@ const DRAG_THRESHOLD_PX = 3;
 const SNAP_THRESHOLD_MS = 80;
 const KF_DEDUP_MS = 20;
 const MIN_CLIP_DURATION_MS = 32;
+const WAVEFORM_BUCKETS = 160;
+const WAVEFORM_VIEWBOX_H = 32;
 
 const ADD_LAYER_OPTIONS: ReadonlyArray<{
   preset: NewLayerPreset;
@@ -77,6 +82,11 @@ interface TimelineKeyframeMarker {
   pctInClip: number;
   count: number;
   effectOnly: boolean;
+}
+
+interface ClipWaveformVisual {
+  bucketCount: number;
+  pathD: string;
 }
 
 function formatSmpte(ms: number, fps: number): string {
@@ -234,6 +244,108 @@ function findSnapCandidate(
   return bestTarget;
 }
 
+function samplePeakRange(
+  peaks: Float32Array,
+  durationSec: number,
+  startSec: number,
+  endSec: number,
+): number {
+  const count = peaks.length;
+  if (count === 0 || durationSec <= 0) return 0;
+  const s0 = Math.max(0, Math.min(durationSec, startSec));
+  const s1 = Math.max(s0, Math.min(durationSec, endSec));
+  const rawIdx0 = Math.floor((s0 / durationSec) * count);
+  const rawIdx1 = Math.ceil((s1 / durationSec) * count);
+  const idx0 = Math.max(0, Math.min(count - 1, rawIdx0));
+  const idx1 = Math.max(idx0 + 1, Math.min(count, rawIdx1));
+  let peak = 0;
+  for (let i = idx0; i < idx1; i++) {
+    const v = peaks[i] ?? 0;
+    if (Number.isFinite(v) && v > peak) {
+      peak = v;
+    }
+  }
+  return peak > 1 ? 1 : peak < 0 ? 0 : peak;
+}
+
+function buildAudioClipWaveform(
+  layer: AmLayer,
+  totalTime: number,
+  peaks: Float32Array,
+  durationSec: number,
+): ClipWaveformVisual | null {
+  if (peaks.length === 0 || !Number.isFinite(durationSec) || durationSec <= 0 || totalTime <= 0) {
+    return null;
+  }
+
+  const visStartMs = Math.max(0, Math.min(totalTime, layer.startTime));
+  const visEndMs = Math.max(visStartMs, Math.min(totalTime, layer.endTime));
+  const visSpanMs = visEndMs - visStartMs;
+  if (visSpanMs <= 0) return null;
+
+  const layerSpeed = Math.max(0.01, Number.isFinite(layer.speed) ? (layer.speed as number) : 1);
+  const maxDur = Math.max(0.001, durationSec);
+  const rawInSec = Math.max(0, (layer.inTime ?? 0) / 1000);
+  const inSec = Math.min(rawInSec, Math.max(0, maxDur - 0.001));
+  const rawOutSec =
+    layer.outTime !== undefined && layer.outTime > (layer.inTime ?? 0)
+      ? layer.outTime / 1000
+      : maxDur;
+  const outSec = Math.max(inSec + 0.001, Math.min(maxDur, rawOutSec));
+  const loopSpanSec = Math.max(0.001, outSec - inSec);
+  const isLoop = Boolean(layer.loop);
+
+  const bucketCount = Math.min(WAVEFORM_BUCKETS, Math.max(1, peaks.length));
+  const halfH = WAVEFORM_VIEWBOX_H / 2;
+  const maxHalfBar = halfH - 1;
+  const minHalfBar = 0.75;
+  const parts: string[] = [];
+
+  for (let i = 0; i < bucketCount; i++) {
+    const u0 = i / bucketCount;
+    const u1 = (i + 1) / bucketCount;
+    const sceneSec0 = (visStartMs + u0 * visSpanMs - layer.startTime) / 1000;
+    const sceneSec1 = (visStartMs + u1 * visSpanMs - layer.startTime) / 1000;
+    const mediaElapsed0 = Math.max(0, sceneSec0) * layerSpeed;
+    const mediaElapsed1 = Math.max(mediaElapsed0, sceneSec1) * layerSpeed;
+
+    let amp = -1;
+    if (isLoop) {
+      const span = mediaElapsed1 - mediaElapsed0;
+      if (span >= loopSpanSec) {
+        amp = samplePeakRange(peaks, durationSec, inSec, outSec);
+      } else {
+        const w0 = ((mediaElapsed0 % loopSpanSec) + loopSpanSec) % loopSpanSec;
+        const w1 = w0 + span;
+        if (w1 <= loopSpanSec) {
+          amp = samplePeakRange(peaks, durationSec, inSec + w0, inSec + w1);
+        } else {
+          const p1 = samplePeakRange(peaks, durationSec, inSec + w0, outSec);
+          const p2 = samplePeakRange(peaks, durationSec, inSec, inSec + (w1 - loopSpanSec));
+          amp = Math.max(p1, p2);
+        }
+      }
+    } else {
+      const t0 = inSec + mediaElapsed0;
+      if (t0 < outSec) {
+        const t1 = Math.min(outSec, inSec + mediaElapsed1);
+        amp = samplePeakRange(peaks, durationSec, t0, t1);
+      }
+    }
+
+    if (amp < 0) continue;
+
+    const h2 = Math.max(minHalfBar, amp * maxHalfBar);
+    const y = (halfH - h2).toFixed(2);
+    const h = (h2 * 2).toFixed(2);
+    const x = (i + 0.16).toFixed(2);
+    parts.push(`M${x} ${y}h0.68v${h}h-0.68Z`);
+  }
+
+  if (parts.length === 0) return null;
+  return { bucketCount, pathD: parts.join('') };
+}
+
 export function TimelineBar({
   project,
   currentTimeMs,
@@ -253,6 +365,8 @@ export function TimelineBar({
   onToggleMute,
   onSelectLayer,
   editor,
+  getAudioWaveform,
+  waveformRevision,
 }: TimelineBarProps) {
   const [timelineZoom, setTimelineZoom] = useState<number>(1);
   const [addMenuPos, setAddMenuPos] = useState<{ left: number; bottom: number } | null>(null);
@@ -263,6 +377,7 @@ export function TimelineBar({
   const clipDragRef = useRef<ClipDragSession | null>(null);
   const addBtnRef = useRef<HTMLButtonElement | null>(null);
   const addPopoverRef = useRef<HTMLDivElement | null>(null);
+  const mediaFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const totalTime = project?.scene.totalTime && project.scene.totalTime > 0 ? project.scene.totalTime : 0;
   const fps = project?.scene.fps && project.scene.fps > 0 ? project.scene.fps : 60;
@@ -308,6 +423,22 @@ export function TimelineBar({
     }
     return map;
   }, [project, totalTime]);
+
+  const waveformsByLayerId = useMemo(() => {
+    void waveformRevision;
+    const map = new Map<string, ClipWaveformVisual>();
+    if (!project || !getAudioWaveform || totalTime <= 0) return map;
+    for (const layer of project.layers) {
+      if (layer.tag !== 'audio' || !layer.src) continue;
+      const wf = getAudioWaveform(layer.src, WAVEFORM_BUCKETS);
+      if (!wf || wf.peaks.length === 0) continue;
+      const visual = buildAudioClipWaveform(layer, totalTime, wf.peaks, wf.durationSec);
+      if (visual) {
+        map.set(layer.id, visual);
+      }
+    }
+    return map;
+  }, [project, totalTime, waveformRevision, getAudioWaveform]);
 
   const snapTargets = useMemo(() => {
     const targets: number[] = [Math.round(currentTimeMs)];
@@ -571,9 +702,17 @@ export function TimelineBar({
     const btn = addBtnRef.current;
     if (!btn) return;
     const rect = btn.getBoundingClientRect();
-    const clampedLeft = Math.max(8, Math.min(rect.left, window.innerWidth - 164));
+    const clampedLeft = Math.max(8, Math.min(rect.left, window.innerWidth - 224));
     const bottom = Math.max(8, window.innerHeight - rect.top + 6);
     setAddMenuPos({ left: clampedLeft, bottom });
+  };
+
+  const handleMediaFilesChange = (e: ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files ? Array.from(e.target.files) : [];
+    e.target.value = '';
+    if (files.length > 0) {
+      void editor?.addMediaFilesAsLayers?.(files);
+    }
   };
 
   const handleBookmarkClick = (e: ReactMouseEvent<HTMLButtonElement>, bmMs: number) => {
@@ -783,7 +922,7 @@ export function TimelineBar({
                   className="wm-tl-tool-btn is-accent"
                   disabled={!project}
                   onClick={handleToggleAddMenu}
-                  title="Add a new layer (Rect, Circle, Text, Null, Camera)"
+                  title="Add a new layer or import media (Rect, Circle, Text, Null, Camera, Image/Video/Audio)"
                   aria-expanded={Boolean(addMenuPos)}
                 >
                   + Layer
@@ -849,6 +988,48 @@ export function TimelineBar({
                 >
                   ✕ Del
                 </button>
+
+                {selectedLayer?.tag === 'embedScene' ? (
+                  <>
+                    <button
+                      type="button"
+                      className="wm-tl-tool-btn"
+                      style={{
+                        background: 'var(--purple-dim)',
+                        borderColor: 'rgba(167, 139, 250, 0.45)',
+                        color: '#ddd6fe',
+                      }}
+                      disabled={!project}
+                      onClick={() => editor.enterEmbedScene?.(selectedLayer.id)}
+                      title={`Enter "${selectedLayer.label || selectedLayer.id}" group scene`}
+                    >
+                      ↳ Enter
+                    </button>
+                    <button
+                      type="button"
+                      className="wm-tl-tool-btn"
+                      disabled={!project || Boolean(selectedLayer.locked)}
+                      onClick={() => editor.ungroupEmbedScene?.(selectedLayer.id)}
+                      title={
+                        selectedLayer.locked
+                          ? 'Unlock group to ungroup'
+                          : `Ungroup "${selectedLayer.label || selectedLayer.id}" into parent scene`
+                      }
+                    >
+                      ⊞ Ungroup
+                    </button>
+                  </>
+                ) : selectedLayer && !selectedLayer.locked ? (
+                  <button
+                    type="button"
+                    className="wm-tl-tool-btn"
+                    disabled={!project}
+                    onClick={() => editor.groupLayers?.([selectedLayer.id])}
+                    title="Wrap selected layer into an EmbedScene Group"
+                  >
+                    ⊞ Group
+                  </button>
+                ) : null}
               </div>
             </>
           )}
@@ -888,6 +1069,19 @@ export function TimelineBar({
         </div>
       </div>
 
+      {/* Hidden Media File Picker (stays mounted when + Layer popover closes) */}
+      {editor && (
+        <input
+          ref={mediaFileInputRef}
+          type="file"
+          multiple
+          accept="image/*,video/*,audio/*"
+          className="wm-hidden-input"
+          style={{ display: 'none' }}
+          onChange={handleMediaFilesChange}
+        />
+      )}
+
       {/* Quick Add Layer Popover */}
       {editor && addMenuPos && (
         <div
@@ -913,6 +1107,26 @@ export function TimelineBar({
               <span>{opt.label}</span>
             </button>
           ))}
+          <div
+            role="separator"
+            style={{
+              height: 1,
+              margin: '4px 4px',
+              background: 'var(--border-hairline)',
+            }}
+          />
+          <button
+            type="button"
+            className="wm-tl-add-option"
+            role="menuitem"
+            onClick={() => {
+              setAddMenuPos(null);
+              mediaFileInputRef.current?.click();
+            }}
+          >
+            <span className="wm-tl-add-dot" style={{ backgroundColor: '#60a5fa' }} />
+            <span>Import Image / Video / Audio…</span>
+          </button>
         </div>
       )}
 
@@ -987,6 +1201,8 @@ export function TimelineBar({
                 const isDraggingThis = dragVisual?.layerId === layer.id;
                 const displayName = layer.label || `#${layer.id}`;
                 const keyframes = keyframesByLayerId.get(layer.id) ?? [];
+                const audioWaveform =
+                  layer.tag === 'audio' ? waveformsByLayerId.get(layer.id) : undefined;
 
                 return (
                   <div
@@ -1027,6 +1243,10 @@ export function TimelineBar({
                             : locked
                               ? ' · Locked'
                               : ''
+                        }${
+                          layer.tag === 'embedScene' && editor?.enterEmbedScene
+                            ? ' · Double-click to enter group'
+                            : ''
                         }`}
                         onPointerDown={(e) => {
                           if (editor) {
@@ -1047,7 +1267,31 @@ export function TimelineBar({
                         onPointerMove={editor ? handleClipDragMove : undefined}
                         onPointerUp={editor ? endClipDrag : undefined}
                         onPointerCancel={editor ? endClipDrag : undefined}
+                        onDoubleClick={(e) => {
+                          if (layer.tag === 'embedScene' && editor?.enterEmbedScene) {
+                            e.stopPropagation();
+                            editor.enterEmbedScene(layer.id);
+                          }
+                        }}
                       >
+                        {audioWaveform && (
+                          <svg
+                            viewBox={`0 0 ${audioWaveform.bucketCount} ${WAVEFORM_VIEWBOX_H}`}
+                            preserveAspectRatio="none"
+                            aria-hidden="true"
+                            style={{
+                              position: 'absolute',
+                              inset: '2px 4px',
+                              width: 'calc(100% - 8px)',
+                              height: 'calc(100% - 4px)',
+                              pointerEvents: 'none',
+                              opacity: 0.45,
+                              display: 'block',
+                            }}
+                          >
+                            <path d={audioWaveform.pathD} fill="#fffbeb" />
+                          </svg>
+                        )}
                         <div className="wm-clip-content">
                           {locked && (
                             <span className="wm-clip-lock-badge" aria-hidden="true">
@@ -1069,6 +1313,7 @@ export function TimelineBar({
                               onPointerMove={handleClipDragMove}
                               onPointerUp={endClipDrag}
                               onPointerCancel={endClipDrag}
+                              onDoubleClick={(e) => e.stopPropagation()}
                             />
                             <div
                               className={`wm-clip-trim-handle is-right ${
@@ -1079,6 +1324,7 @@ export function TimelineBar({
                               onPointerMove={handleClipDragMove}
                               onPointerUp={endClipDrag}
                               onPointerCancel={endClipDrag}
+                              onDoubleClick={(e) => e.stopPropagation()}
                             />
                           </>
                         )}
@@ -1096,6 +1342,7 @@ export function TimelineBar({
                                 kf.count > 1 ? ` · ${kf.count} props` : ''
                               }`}
                               onPointerDown={(e) => e.stopPropagation()}
+                              onDoubleClick={(e) => e.stopPropagation()}
                               onClick={(e) => {
                                 e.stopPropagation();
                                 onSelectLayer(layer.id);

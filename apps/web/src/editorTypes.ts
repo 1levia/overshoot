@@ -1,9 +1,11 @@
 import type {
   AmBlendingMode,
+  AmEffect,
   AmFillType,
   AmPropertyValue,
   AmTextAlign,
   AmTextureCropMode,
+  SceneBreadcrumb,
   SolidColor,
   Vec2,
   Vec3,
@@ -57,6 +59,13 @@ export interface LayerTextPatch {
   font?: string;
   wrapWidth?: number;
   align?: AmTextAlign;
+}
+
+export interface CustomFontOption {
+  id: string;
+  name: string;
+  fileName: string;
+  amFontUri: string;
 }
 
 export interface ProjectEditorActions {
@@ -125,4 +134,19 @@ export interface ProjectEditorActions {
   // Bookmarks & Scene settings
   toggleBookmarkAtTime: (timeMs: number) => void;
   openSceneSettings: () => void;
+
+  // Pro Editor: Media layers, Copy/Paste Effects & Curves, EmbedScene Groups, Custom Fonts
+  addMediaFilesAsLayers?: (files: File[]) => Promise<void> | void;
+  copiedEffect?: AmEffect | null;
+  copyEffect?: (effect: AmEffect) => void;
+  pasteEffect?: (layerId: string) => void;
+  copiedCurve?: string | null;
+  copyCurve?: (easing: string) => void;
+  groupLayers?: (layerIds: string[], label?: string) => void;
+  ungroupEmbedScene?: (layerId: string) => void;
+  enterEmbedScene?: (layerId: string) => void;
+  exitEmbedSceneToDepth?: (depth: number) => void;
+  sceneBreadcrumbs?: SceneBreadcrumb[];
+  customFonts?: CustomFontOption[];
+  openFontManager?: () => void;
 }

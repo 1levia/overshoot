@@ -7,14 +7,32 @@ import {
   evaluateTransform,
   fractionalTime,
 } from '../eval/keyable.js';
-import type { AmLayer, AmProject, AmProperty, SolidColor, Vec2, Vec3 } from '../types.js';
+import type {
+  AmEffect,
+  AmLayer,
+  AmProject,
+  AmProperty,
+  SolidColor,
+  Vec2,
+  Vec3,
+} from '../types.js';
 import { parseProject } from '../xml/parseProject.js';
 import { serializeProject } from '../xml/serializeProject.js';
+import {
+  addMediaLayer as indexAddMediaLayer,
+  createEmbedSceneGroup as indexCreateEmbedSceneGroup,
+  getSceneAtPath as indexGetSceneAtPath,
+  pasteEffectToLayer as indexPasteEffectToLayer,
+  ungroupEmbedScene as indexUngroupEmbedScene,
+  updateSceneAtPath as indexUpdateSceneAtPath,
+} from '../index.js';
 import { EditorHistory } from './history.js';
 import {
   addEffectToLayer,
   addLayer,
+  addMediaLayer,
   createBlankProject,
+  createEmbedSceneGroup,
   deleteEffectPropertyKeyframe,
   deleteKeyframeFromKeyable,
   deleteLayer,
@@ -22,6 +40,8 @@ import {
   duplicateLayer,
   findKeyframeIndexNear,
   generateUniqueLayerId,
+  getSceneAtPath,
+  pasteEffectToLayer,
   removeEffectFromLayer,
   reorderEffectOnLayer,
   reorderLayer,
@@ -34,12 +54,14 @@ import {
   toggleFillColorKeyframeAtTime,
   toggleKeyableKeyframeAtTime,
   toggleTransformKeyframeAtTime,
+  ungroupEmbedScene,
   updateEffectPropertyAtTime,
   updateEffectPropertyEasing,
   updateFillColorAtTime,
   updateLayerMeta,
   updateLayerText,
   updateLayerTiming,
+  updateSceneAtPath,
   updateSceneSettings,
   updateTransformEasing,
   updateTransformPropertyAtTime,
@@ -1081,5 +1103,566 @@ describe('XML round-trip (parseProject(serializeProject(mutatedProject)))', () =
       y: 2,
       z: 3,
     });
+  });
+});
+
+describe('pasteEffectToLayer', () => {
+  it('deep-clones an effect with keyframes and appends to effects & effectIds', () => {
+    let proj = createBlankProject();
+    const srcRes = addLayer(proj, 'rect', 0);
+    const dstRes = addLayer(srcRes.project, 'circle', 0);
+    proj = dstRes.project;
+
+    proj = addEffectToLayer(proj, srcRes.layerId, 'com.alightcreative.effects.gaussianblur');
+    proj = toggleEffectPropertyKeyframeAtTime(
+      proj,
+      srcRes.layerId,
+      0,
+      'strength',
+      'float',
+      0,
+      0.2,
+    );
+    proj = updateEffectPropertyAtTime(proj, srcRes.layerId, 0, 'strength', 'float', 1, 1.4);
+    proj = updateEffectPropertyEasing(
+      proj,
+      srcRes.layerId,
+      0,
+      'strength',
+      1,
+      'cubicBezier 0.42 0 0.58 1',
+    );
+    proj = updateEffectPropertyAtTime(proj, srcRes.layerId, 0, 'offset', 'vec2', 0, {
+      x: 10,
+      y: 20,
+    });
+    proj = toggleEffectHidden(proj, srcRes.layerId, 0);
+
+    const sourceEffect = getLayer(proj, srcRes.layerId).effects[0]!;
+    sourceEffect.locallyApplied = true;
+
+    const pastedProj = pasteEffectToLayer(proj, dstRes.layerId, sourceEffect);
+    expect(pastedProj).not.toBe(proj);
+
+    // Original untouched
+    expect(getLayer(proj, dstRes.layerId).effects).toHaveLength(0);
+    expect(getLayer(proj, dstRes.layerId).effectIds).toEqual([]);
+
+    const dstLayer = getLayer(pastedProj, dstRes.layerId);
+    expect(dstLayer.effects).toHaveLength(1);
+    expect(dstLayer.effectIds).toEqual(['com.alightcreative.effects.gaussianblur']);
+
+    const pasted = dstLayer.effects[0]!;
+    expect(pasted).not.toBe(sourceEffect);
+    expect(pasted.hidden).toBe(true);
+    expect(pasted.locallyApplied).toBe(true);
+    expect(pasted.propertyList).toHaveLength(2);
+    expect(pasted.properties.strength?.keyframes).toEqual([
+      { t: 0, value: 0.2 },
+      { t: 1, value: 1.4, easing: 'cubicBezier 0.42 0 0.58 1' },
+    ]);
+    expect(pasted.properties.offset?.value).toEqual({ x: 10, y: 20 });
+
+    // Verify deep clone isolation: mutating sourceEffect must not leak into pasted
+    (sourceEffect.properties.offset!.value as Vec2).x = 999;
+    sourceEffect.properties.strength!.keyframes[0]!.value = 777;
+    expect(pasted.properties.offset?.value).toEqual({ x: 10, y: 20 });
+    expect(pasted.properties.strength?.keyframes[0]!.value).toBe(0.2);
+
+    // Works when source effect only has `properties` map populated (empty propertyList)
+    const mapOnlyEffect: AmEffect = {
+      id: 'com.alightcreative.effects.exposure',
+      properties: {
+        exposure: {
+          name: 'exposure',
+          type: 'float',
+          rawType: 'float',
+          value: 0.75,
+          keyframes: [],
+          keyed: false,
+        },
+      },
+      propertyList: [],
+    };
+    const withSecond = pasteEffectToLayer(pastedProj, dstRes.layerId, mapOnlyEffect);
+    const dstAfter = getLayer(withSecond, dstRes.layerId);
+    expect(dstAfter.effectIds).toEqual([
+      'com.alightcreative.effects.gaussianblur',
+      'com.alightcreative.effects.exposure',
+    ]);
+    expect(dstAfter.effects[1]!.propertyList).toHaveLength(1);
+    expect(dstAfter.effects[1]!.properties.exposure?.value).toBe(0.75);
+  });
+
+  it('returns unchanged project when target layer is missing or locked', () => {
+    let proj = createBlankProject();
+    const res = addLayer(proj, 'rect', 0);
+    proj = updateLayerMeta(res.project, res.layerId, { locked: true });
+
+    const eff: AmEffect = {
+      id: 'com.alightcreative.effects.vignette',
+      properties: {},
+      propertyList: [],
+    };
+
+    expect(pasteEffectToLayer(proj, 'missing-id', eff)).toBe(proj);
+    expect(pasteEffectToLayer(proj, res.layerId, eff)).toBe(proj);
+  });
+});
+
+describe('addMediaLayer', () => {
+  it('adds image, video, and audio layers with proper media registry, fitting, timing, and XML round-trip', () => {
+    const base = createBlankProject({
+      title: 'Media Scene',
+      width: 1280,
+      height: 720,
+      fps: 30,
+      totalTime: 5000,
+    });
+
+    // 1. Portrait image fitted within 1280x720 preserving aspect ratio (1000x2000 -> 360x720 -> half {180, 360})
+    const imgRes = addMediaLayer(base, {
+      kind: 'image',
+      uri: 'file:///media/portrait.png',
+      fileName: 'portrait.png',
+      width: 1000,
+      height: 2000,
+      startTimeMs: 500,
+      mimeType: 'image/png',
+    });
+
+    // Immutability check
+    expect(base.layers).toHaveLength(0);
+    expect(base.media).toHaveLength(0);
+
+    const imgLayer = getLayer(imgRes.project, imgRes.layerId);
+    expect(imgLayer.tag).toBe('shape');
+    expect(imgLayer.shapeType).toBe('.rect');
+    expect(imgLayer.label).toBe('portrait.png');
+    expect(imgLayer.fillType).toBe('media');
+    expect(imgLayer.fillImage).toBe('file:///media/portrait.png');
+    expect(imgLayer.fillVideo).toBeUndefined();
+    expect(imgLayer.mediaFillMode).toBe('fill');
+    expect(imgLayer.startTime).toBe(500);
+    expect(imgLayer.endTime).toBe(3500);
+    expect(imgLayer.transform.location.value).toEqual({ x: 640, y: 360, z: 0 });
+    expect(imgLayer.shapeProperties.size?.value).toEqual({ x: 180, y: 360 });
+    expect(imgRes.project.scene.totalTime).toBe(5000);
+    expect(imgRes.project.media).toHaveLength(1);
+    expect(imgRes.project.media[0]).toMatchObject({
+      uri: 'file:///media/portrait.png',
+      filename: 'portrait.png',
+      type: 'image/png',
+      width: 1000,
+      height: 2000,
+    });
+
+    // Adding same URI again preserves existing media item without duplicating
+    const imgDupRes = addMediaLayer(imgRes.project, {
+      kind: 'image',
+      uri: 'file:///media/portrait.png',
+      fileName: 'portrait-copy.png',
+      startTimeMs: -250, // clamped to 0
+    });
+    expect(imgDupRes.project.media).toHaveLength(1);
+    const imgDupLayer = getLayer(imgDupRes.project, imgDupRes.layerId);
+    expect(imgDupLayer.startTime).toBe(0);
+    expect(imgDupLayer.endTime).toBe(3000);
+    // Fallback half-extents when width/height omitted -> scene half-size
+    expect(imgDupLayer.shapeProperties.size?.value).toEqual({ x: 640, y: 360 });
+
+    // 2. Video layer: long clip clamped to max(scene.totalTime, start + 3000), preserves full outTime
+    const vidRes = addMediaLayer(imgDupRes.project, {
+      kind: 'video',
+      uri: 'file:///media/clip.mp4',
+      fileName: 'clip.mp4',
+      width: 1920,
+      height: 1080,
+      durationMs: 12000,
+      startTimeMs: 1000,
+      mimeType: 'video/mp4',
+    });
+    const vidLayer = getLayer(vidRes.project, vidRes.layerId);
+    expect(vidLayer.tag).toBe('shape');
+    expect(vidLayer.shapeType).toBe('.rect');
+    expect(vidLayer.fillType).toBe('media');
+    expect(vidLayer.fillVideo).toBe('file:///media/clip.mp4');
+    expect(vidLayer.fillImage).toBeUndefined();
+    expect(vidLayer.mediaFillMode).toBe('fill');
+    expect(vidLayer.inTime).toBe(0);
+    expect(vidLayer.outTime).toBe(12000);
+    expect(vidLayer.speed).toBe(1);
+    expect(vidLayer.startTime).toBe(1000);
+    expect(vidLayer.endTime).toBe(5000);
+    expect(vidLayer.shapeProperties.size?.value).toEqual({ x: 640, y: 360 });
+    expect(vidRes.project.media).toHaveLength(2);
+
+    // 3. Audio layer starting near end bumps scene.totalTime
+    const audRes = addMediaLayer(vidRes.project, {
+      kind: 'audio',
+      uri: 'file:///media/beat.mp3',
+      fileName: 'beat.mp3',
+      durationMs: 4000,
+      startTimeMs: 4000,
+      mimeType: 'audio/mpeg',
+    });
+    const audLayer = getLayer(audRes.project, audRes.layerId);
+    expect(audLayer.tag).toBe('audio');
+    expect(audLayer.label).toBe('beat.mp3');
+    expect(audLayer.src).toBe('file:///media/beat.mp3');
+    expect(audLayer.inTime).toBe(0);
+    expect(audLayer.outTime).toBe(4000);
+    expect(audLayer.speed).toBe(1);
+    expect(audLayer.gain?.value).toBe(1);
+    expect(audLayer.mediaFillMode).toBe('fill');
+    expect(audLayer.transform.location.value).toEqual({ x: 0, y: 0, z: 0 });
+    expect(audLayer.startTime).toBe(4000);
+    expect(audLayer.endTime).toBe(7000); // min(max(5000, 7000), 8000) = 7000
+    expect(audRes.project.scene.totalTime).toBe(7000);
+    expect(audRes.project.media).toHaveLength(3);
+
+    // Appended in top-of-stack order
+    expect(audRes.project.layers.map((l) => l.id)).toEqual([
+      imgRes.layerId,
+      imgDupRes.layerId,
+      vidRes.layerId,
+      audRes.layerId,
+    ]);
+
+    // Tiny duration enforces minimum 16ms and works on totalTime=0 project
+    const zeroProj = createBlankProject({ totalTime: 0 });
+    const tinyAudio = addMediaLayer(zeroProj, {
+      kind: 'audio',
+      uri: 'file:///media/tick.wav',
+      fileName: 'tick.wav',
+      durationMs: 5,
+      startTimeMs: 100,
+    });
+    const tickLayer = getLayer(tinyAudio.project, tinyAudio.layerId);
+    expect(tickLayer.startTime).toBe(100);
+    expect(tickLayer.endTime).toBe(116);
+    expect(tinyAudio.project.scene.totalTime).toBe(116);
+
+    // XML round-trip verification
+    const xml = serializeProject(audRes.project);
+    const reparsed = parseProject(xml);
+    expect(reparsed.scene.totalTime).toBe(7000);
+    expect(reparsed.media).toHaveLength(3);
+    expect(reparsed.media.map((m) => m.uri)).toEqual([
+      'file:///media/portrait.png',
+      'file:///media/clip.mp4',
+      'file:///media/beat.mp3',
+    ]);
+
+    const rImg = getLayer(reparsed, imgRes.layerId);
+    expect(rImg.tag).toBe('shape');
+    expect(rImg.shapeType).toBe('.rect');
+    expect(rImg.fillType).toBe('media');
+    expect(rImg.fillImage).toBe('file:///media/portrait.png');
+    expect(rImg.shapeProperties.size?.value).toEqual({ x: 180, y: 360 });
+
+    const rVid = getLayer(reparsed, vidRes.layerId);
+    expect(rVid.fillType).toBe('media');
+    expect(rVid.fillVideo).toBe('file:///media/clip.mp4');
+    expect(rVid.inTime).toBe(0);
+    expect(rVid.outTime).toBe(12000);
+    expect(rVid.speed).toBe(1);
+
+    const rAud = getLayer(reparsed, audRes.layerId);
+    expect(rAud.tag).toBe('audio');
+    expect(rAud.src).toBe('file:///media/beat.mp3');
+    expect(rAud.inTime).toBe(0);
+    expect(rAud.outTime).toBe(4000);
+    expect(rAud.speed).toBe(1);
+    expect(rAud.gain?.value).toBe(1);
+    expect(rAud.mediaFillMode).toBe('fill');
+  });
+});
+
+describe('createEmbedSceneGroup and ungroupEmbedScene', () => {
+  it('groups non-contiguous layers preserving z-order, parenting, media, timing, and XML round-trip', () => {
+    let proj = createBlankProject({ width: 1080, height: 1920, totalTime: 8000 });
+    // Stack bottom-to-top: [bgImg, boxA, midCircle, boxB, lockedText, extChild]
+    const bgImg = addMediaLayer(proj, {
+      kind: 'image',
+      uri: 'file:///bg.jpg',
+      fileName: 'bg.jpg',
+      width: 1080,
+      height: 1920,
+      startTimeMs: 0,
+    });
+    const heroImg = addMediaLayer(bgImg.project, {
+      kind: 'image',
+      uri: 'file:///hero.png',
+      fileName: 'hero.png',
+      width: 500,
+      height: 500,
+      startTimeMs: 1000,
+    });
+    const midCircle = addLayer(heroImg.project, 'circle', 500);
+    const boxB = addLayer(midCircle.project, 'rect', 2000);
+    const lockedText = addLayer(boxB.project, 'text', 0);
+    const extChild = addLayer(lockedText.project, 'nullobj', 0);
+    proj = extChild.project;
+
+    // Set timings, animation, locking, and parenting
+    proj = updateLayerTiming(proj, heroImg.layerId, 1000, 3500);
+    proj = updateLayerTiming(proj, boxB.layerId, 2000, 5000);
+    proj = toggleTransformKeyframeAtTime(proj, boxB.layerId, 'rotation', 0, 0);
+    proj = toggleTransformKeyframeAtTime(proj, boxB.layerId, 'rotation', 1, 180);
+    // Internal parent: boxB -> heroImg
+    proj = updateLayerMeta(proj, boxB.layerId, { parent: heroImg.layerId });
+    // External parent pointing into group: extChild -> boxB
+    proj = updateLayerMeta(proj, extChild.layerId, { parent: boxB.layerId });
+    // Locked layer passed in selection must be skipped
+    proj = updateLayerMeta(proj, lockedText.layerId, { locked: true });
+    // External parent on a moved member (heroImg -> bgImg) should be cleared inside nestedScene
+    proj = updateLayerMeta(proj, heroImg.layerId, { parent: bgImg.layerId });
+
+    // Pass reversed/duplicate IDs + locked ID + missing ID
+    const grouped = createEmbedSceneGroup(
+      proj,
+      [boxB.layerId, lockedText.layerId, 'does-not-exist', heroImg.layerId, boxB.layerId],
+      'Hero Card',
+    );
+    expect(grouped.groupId).not.toBe('');
+
+    // Original untouched
+    expect(proj.layers).toHaveLength(6);
+
+    // Highest grouped member was boxB (index 3), so group replaces [heroImg, boxB] at boxB's slot:
+    // [bgImg, midCircle, GROUP, lockedText, extChild]
+    expect(grouped.project.layers.map((l) => l.id)).toEqual([
+      bgImg.layerId,
+      midCircle.layerId,
+      grouped.groupId,
+      lockedText.layerId,
+      extChild.layerId,
+    ]);
+
+    // External child's parent link to moved layer boxB was cleared
+    expect(getLayer(grouped.project, extChild.layerId).parent).toBeUndefined();
+
+    const groupLayer = getLayer(grouped.project, grouped.groupId);
+    expect(groupLayer.tag).toBe('embedScene');
+    expect(groupLayer.label).toBe('Hero Card');
+    expect(groupLayer.fillType).toBe('intrinsic');
+    expect(groupLayer.startTime).toBe(1000);
+    expect(groupLayer.endTime).toBe(5000);
+    expect(groupLayer.transform.location.value).toEqual({ x: 540, y: 960, z: 0 });
+    expect(groupLayer.nestedScene).toBeDefined();
+
+    const nested = groupLayer.nestedScene!;
+    expect(nested.scene.title).toBe('Hero Card');
+    expect(nested.scene.totalTime).toBe(4000);
+    expect(nested.scene.bgcolor).toBe('#00000000');
+    expect(nested.scene.bgcolorRgba).toEqual({ r: 0, g: 0, b: 0, a: 0 });
+    expect(nested.bookmarks).toEqual([]);
+
+    // Only referenced media (`hero.png`) copied into nested scene, NOT `bg.jpg`
+    expect(nested.media.map((m) => m.uri)).toEqual(['file:///hero.png']);
+
+    // Nested layers retain original z-order [heroImg, boxB] and shifted timing
+    expect(nested.layers.map((l) => l.id)).toEqual([heroImg.layerId, boxB.layerId]);
+    const nestedHero = nested.layers[0]!;
+    const nestedBox = nested.layers[1]!;
+    expect(nestedHero.startTime).toBe(0);
+    expect(nestedHero.endTime).toBe(2500);
+    expect(nestedHero.parent).toBeUndefined(); // external parent cleared
+    expect(nestedBox.startTime).toBe(1000);
+    expect(nestedBox.endTime).toBe(4000);
+    expect(nestedBox.parent).toBe(heroImg.layerId); // internal parent preserved!
+
+    // Animated property evaluates identically at shifted nested time
+    const origRot = evaluateTransform(
+      getLayer(proj, boxB.layerId).transform,
+      fractionalTime(getLayer(proj, boxB.layerId), 3500),
+      proj.scene,
+    ).rotation;
+    const nestedRot = evaluateTransform(
+      nestedBox.transform,
+      fractionalTime(nestedBox, 3500 - groupLayer.startTime),
+      nested.scene,
+    ).rotation;
+    expect(nestedRot).toBeCloseTo(origRot, 6);
+
+    // Round-trip through serializeProject -> parseProject
+    const xml = serializeProject(grouped.project);
+    const reparsed = parseProject(xml);
+    const reparsedGroup = getLayer(reparsed, grouped.groupId);
+    expect(reparsedGroup.tag).toBe('embedScene');
+    expect(reparsedGroup.fillType).toBe('intrinsic');
+    expect(reparsedGroup.startTime).toBe(1000);
+    expect(reparsedGroup.endTime).toBe(5000);
+    expect(reparsedGroup.nestedScene?.scene.bgcolor).toBe('#00000000');
+    expect(reparsedGroup.nestedScene?.scene.bgcolorRgba).toEqual({ r: 0, g: 0, b: 0, a: 0 });
+    expect(reparsedGroup.nestedScene?.scene.totalTime).toBe(4000);
+    expect(reparsedGroup.nestedScene?.media.map((m) => m.uri)).toEqual(['file:///hero.png']);
+    expect(reparsedGroup.nestedScene?.layers.map((l) => l.id)).toEqual([
+      heroImg.layerId,
+      boxB.layerId,
+    ]);
+    expect(reparsedGroup.nestedScene?.layers[1]?.parent).toBe(heroImg.layerId);
+
+    // No-op when only locked or missing IDs are given
+    const emptyGroup = createEmbedSceneGroup(proj, [lockedText.layerId, 'missing']);
+    expect(emptyGroup.groupId).toBe('');
+    expect(emptyGroup.project).toBe(proj);
+  });
+
+  it('ungroups an embedScene restoring shifted timestamps, z-position, missing media, and handling duplicates', () => {
+    let proj = createBlankProject({ totalTime: 6000 });
+    const a = addLayer(proj, 'rect', 500);
+    const b = addLayer(a.project, 'circle', 1500);
+    const c = addLayer(b.project, 'text', 0);
+    proj = updateLayerMeta(c.project, b.layerId, { parent: a.layerId });
+
+    const grouped = createEmbedSceneGroup(proj, [a.layerId, b.layerId], 'Pair');
+    // Parent c to group, and add a new media item inside the nested scene only
+    let withExtra = updateLayerMeta(grouped.project, c.layerId, { parent: grouped.groupId });
+    withExtra = updateSceneAtPath(withExtra, [grouped.groupId], (sub) =>
+      addMediaLayer(sub, {
+        kind: 'image',
+        uri: 'file:///nested-only.png',
+        fileName: 'nested-only.png',
+        startTimeMs: 200,
+      }).project,
+    );
+
+    // Locked group cannot be ungrouped
+    const lockedGroupProj = updateLayerMeta(withExtra, grouped.groupId, { locked: true });
+    expect(ungroupEmbedScene(lockedGroupProj, grouped.groupId)).toBe(lockedGroupProj);
+    // Missing or non-embedScene returns unchanged
+    expect(ungroupEmbedScene(withExtra, 'missing')).toBe(withExtra);
+    expect(ungroupEmbedScene(withExtra, c.layerId)).toBe(withExtra);
+
+    // Ungroup restores shifted times, merges nested-only media, clears external parent pointing to group
+    const ungrouped = ungroupEmbedScene(withExtra, grouped.groupId);
+    expect(ungrouped.layers).toHaveLength(4); // a, b, nestedImg, c
+    expect(ungrouped.layers[0]!.id).toBe(a.layerId);
+    expect(ungrouped.layers[1]!.id).toBe(b.layerId);
+    expect(ungrouped.layers[3]!.id).toBe(c.layerId);
+    expect(ungrouped.layers[0]!.startTime).toBe(500);
+    expect(ungrouped.layers[0]!.endTime).toBe(3500);
+    expect(ungrouped.layers[1]!.startTime).toBe(1500);
+    expect(ungrouped.layers[1]!.endTime).toBe(4500);
+    expect(ungrouped.layers[1]!.parent).toBe(a.layerId);
+    expect(ungrouped.layers[2]!.startTime).toBe(700); // 500 groupStart + 200
+    expect(ungrouped.layers[3]!.parent).toBeUndefined();
+    expect(ungrouped.media.map((m) => m.uri)).toEqual(['file:///nested-only.png']);
+
+    // Duplicate group and ungroup both -> guarantees unique layer IDs and valid internal parenting
+    const dup = duplicateLayer(grouped.project, grouped.groupId)!;
+    const afterFirstUngroup = ungroupEmbedScene(dup.project, grouped.groupId);
+    const afterSecondUngroup = ungroupEmbedScene(afterFirstUngroup, dup.layerId);
+    const allIds = afterSecondUngroup.layers.map((l) => l.id);
+    expect(new Set(allIds).size).toBe(allIds.length);
+    // Both copies preserve valid parent links pointing to their own sibling rect
+    const circles = afterSecondUngroup.layers.filter((l) => l.shapeType === '.circle');
+    expect(circles).toHaveLength(2);
+    for (const circle of circles) {
+      expect(circle.parent).toBeDefined();
+      expect(afterSecondUngroup.layers.some((l) => l.id === circle.parent)).toBe(true);
+    }
+  });
+});
+
+describe('getSceneAtPath and updateSceneAtPath (nested scene navigation)', () => {
+  it('resolves breadcrumbs and immutably updates scenes at arbitrary nesting depths', () => {
+    let root = createBlankProject({ title: 'Root Comp', width: 1280, height: 720 });
+    const sibling = addLayer(root, 'rect', 0);
+    const innerA = addLayer(sibling.project, 'circle', 200);
+    const innerB = addLayer(innerA.project, 'text', 400);
+    root = innerB.project;
+
+    // Depth 1 group
+    const g1 = createEmbedSceneGroup(root, [innerA.layerId, innerB.layerId], 'Outer Group');
+    root = g1.project;
+
+    // Depth 2 group created inside Outer Group using updateSceneAtPath!
+    let innerGroupId = '';
+    root = updateSceneAtPath(root, [g1.groupId], (sub) => {
+      const g2 = createEmbedSceneGroup(sub, [innerB.layerId], 'Inner Group');
+      innerGroupId = g2.groupId;
+      return g2.project;
+    });
+
+    // Depth 3 group inside Inner Group!
+    let deepGroupId = '';
+    root = updateSceneAtPath(root, [g1.groupId, innerGroupId], (sub) => {
+      const g3 = createEmbedSceneGroup(sub, [innerB.layerId], 'Deepest Group');
+      deepGroupId = g3.groupId;
+      return g3.project;
+    });
+
+    // Depth 0 lookup
+    const atRoot = getSceneAtPath(root, []);
+    expect(atRoot).not.toBeNull();
+    expect(atRoot!.project).toBe(root);
+    expect(atRoot!.layer).toBeNull();
+    expect(atRoot!.breadcrumbs).toEqual([{ layerId: null, label: 'Root Comp' }]);
+
+    // Empty root title falls back to 'Main Scene'
+    const untitled = createBlankProject({ title: '' });
+    expect(getSceneAtPath(untitled, [])?.breadcrumbs).toEqual([
+      { layerId: null, label: 'Main Scene' },
+    ]);
+
+    // Depth 3 lookup
+    const atDeep = getSceneAtPath(root, [g1.groupId, innerGroupId, deepGroupId]);
+    expect(atDeep).not.toBeNull();
+    expect(atDeep!.layer?.id).toBe(deepGroupId);
+    expect(atDeep!.breadcrumbs).toEqual([
+      { layerId: null, label: 'Root Comp' },
+      { layerId: g1.groupId, label: 'Outer Group' },
+      { layerId: innerGroupId, label: 'Inner Group' },
+      { layerId: deepGroupId, label: 'Deepest Group' },
+    ]);
+    expect(atDeep!.project.layers.map((l) => l.id)).toEqual([innerB.layerId]);
+
+    // Invalid paths return null
+    expect(getSceneAtPath(root, ['missing'])).toBeNull();
+    expect(getSceneAtPath(root, [sibling.layerId])).toBeNull(); // non-embedScene
+    expect(getSceneAtPath(root, [g1.groupId, 'missing'])).toBeNull();
+    expect(getSceneAtPath(root, [g1.groupId, innerGroupId, innerB.layerId])).toBeNull();
+
+    // Update at depth 3 immutably updates text while preserving structural sharing on untouched sibling
+    const origSiblingRef = getLayer(root, sibling.layerId);
+    const updatedRoot = updateSceneAtPath(root, [g1.groupId, innerGroupId, deepGroupId], (sub) =>
+      updateLayerText(sub, innerB.layerId, { content: 'Edited Deep Inside!' }),
+    );
+    expect(updatedRoot).not.toBe(root);
+    expect(getLayer(updatedRoot, sibling.layerId)).toBe(origSiblingRef); // structural sharing
+    expect(
+      getSceneAtPath(updatedRoot, [g1.groupId, innerGroupId, deepGroupId])?.project.layers[0]?.text
+        ?.content,
+    ).toBe('Edited Deep Inside!');
+    // Original deep scene untouched
+    expect(
+      getSceneAtPath(root, [g1.groupId, innerGroupId, deepGroupId])?.project.layers[0]?.text
+        ?.content,
+    ).toBe('New Text');
+
+    // Depth 0 updateSceneAtPath invokes updater on root
+    const renamedRoot = updateSceneAtPath(root, [], (p) =>
+      updateSceneSettings(p, { title: 'Renamed Root' }),
+    );
+    expect(renamedRoot.scene.title).toBe('Renamed Root');
+
+    // Invalid path or no-op updater returns exact root reference
+    expect(
+      updateSceneAtPath(root, [g1.groupId, 'non-existent'], (sub) =>
+        updateSceneSettings(sub, { title: 'Nope' }),
+      ),
+    ).toBe(root);
+    expect(updateSceneAtPath(root, [g1.groupId, innerGroupId], (sub) => sub)).toBe(root);
+
+    // Verify all new APIs are re-exported from package root index.ts
+    expect(indexPasteEffectToLayer).toBe(pasteEffectToLayer);
+    expect(indexAddMediaLayer).toBe(addMediaLayer);
+    expect(indexCreateEmbedSceneGroup).toBe(createEmbedSceneGroup);
+    expect(indexUngroupEmbedScene).toBe(ungroupEmbedScene);
+    expect(indexGetSceneAtPath).toBe(getSceneAtPath);
+    expect(indexUpdateSceneAtPath).toBe(updateSceneAtPath);
   });
 });

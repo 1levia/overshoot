@@ -4,15 +4,19 @@ import {
   SOLID_WHITE,
   addEffectToLayer,
   addLayer,
+  addMediaLayer,
   createBlankProject,
+  createEmbedSceneGroup,
   deleteEffectPropertyKeyframe,
   deleteLayer,
   deleteTransformKeyframe,
   duplicateLayer,
   frameNumberFromTime,
+  getSceneAtPath,
   layerFractionalTime,
   parseAmColor,
   parseProject,
+  pasteEffectToLayer,
   removeEffectFromLayer,
   reorderEffectOnLayer,
   reorderLayer,
@@ -24,12 +28,14 @@ import {
   toggleEffectPropertyKeyframeAtTime,
   toggleFillColorKeyframeAtTime,
   toggleTransformKeyframeAtTime,
+  ungroupEmbedScene,
   updateEffectPropertyAtTime,
   updateEffectPropertyEasing,
   updateFillColorAtTime,
   updateLayerMeta,
   updateLayerText,
   updateLayerTiming,
+  updateSceneAtPath,
   updateSceneSettings,
   updateTransformEasing,
   updateTransformPropertyAtTime,
@@ -55,6 +61,7 @@ import {
 } from '@web-motion/am-render';
 import type {
   CurveEditorTarget,
+  CustomFontOption,
   NewLayerPreset,
   ProjectEditorActions,
   SceneSettingsPatch,
@@ -67,6 +74,20 @@ import { ExportPanel } from './components/ExportPanel.js';
 import { CurveEditorModal } from './components/CurveEditorModal.js';
 import { AddEffectModal } from './components/AddEffectModal.js';
 import { SceneSettingsModal } from './components/SceneSettingsModal.js';
+import { ProjectLibraryModal } from './components/ProjectLibraryModal.js';
+import {
+  deleteCustomFont,
+  deleteSavedProject,
+  generateLibraryId,
+  listCustomFonts,
+  listProjectMediaBlobs,
+  listSavedProjects,
+  saveCustomFont,
+  saveProjectMediaBlob,
+  saveProjectRecord,
+  type SavedFontRecord,
+  type SavedProjectRecord,
+} from './storage/projectLibraryDb.js';
 
 function catalogParamToProperty(def: EffectParamDef): AmProperty | null {
   if (def.kind === 'texture' || def.kind === 'tip' || def.kind === 'section' || !def.id) {
@@ -254,6 +275,23 @@ function isValidCatalog(data: unknown): data is EffectCatalog {
   return Array.isArray(candidate['effects']) && Array.isArray(candidate['shapes']);
 }
 
+function captureCanvasThumbnail(canvas: HTMLCanvasElement | null): string | undefined {
+  if (!canvas || canvas.width <= 0 || canvas.height <= 0) return undefined;
+  try {
+    const maxDim = 256;
+    const scale = Math.min(1, maxDim / Math.max(canvas.width, canvas.height));
+    const thumb = document.createElement('canvas');
+    thumb.width = Math.max(2, Math.round(canvas.width * scale));
+    thumb.height = Math.max(2, Math.round(canvas.height * scale));
+    const ctx = thumb.getContext('2d');
+    if (!ctx) return undefined;
+    ctx.drawImage(canvas, 0, 0, thumb.width, thumb.height);
+    return thumb.toDataURL('image/jpeg', 0.72);
+  } catch {
+    return undefined;
+  }
+}
+
 export function App() {
   const [project, setProject] = useState<AmProject | null>(null);
   const [rawXml, setRawXml] = useState<string | null>(null);
@@ -281,8 +319,20 @@ export function App() {
   const [showMediaModal, setShowMediaModal] = useState<boolean>(false);
   const [showExportPanel, setShowExportPanel] = useState<boolean>(false);
   const [showSceneSettings, setShowSceneSettings] = useState<boolean>(false);
+  const [showLibraryModal, setShowLibraryModal] = useState<boolean>(false);
   const [addEffectLayerId, setAddEffectLayerId] = useState<string | null>(null);
   const [curveTarget, setCurveTarget] = useState<CurveEditorTarget | null>(null);
+  const [scenePath, setScenePath] = useState<string[]>([]);
+  const [copiedEffect, setCopiedEffect] = useState<AmEffect | null>(null);
+  const [copiedCurve, setCopiedCurve] = useState<string | null>(null);
+  const [waveformRevision, setWaveformRevision] = useState<number>(0);
+
+  const [savedProjects, setSavedProjects] = useState<SavedProjectRecord[]>([]);
+  const [savedFonts, setSavedFonts] = useState<SavedFontRecord[]>([]);
+  const [activeLibraryId, setActiveLibraryId] = useState<string | null>(null);
+  const [autoSaveStatus, setAutoSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
+  const [lastSavedAt, setLastSavedAt] = useState<number | null>(null);
+
   const [hasEdits, setHasEdits] = useState<boolean>(false);
   const [historyMeta, setHistoryMeta] = useState<{ canUndo: boolean; canRedo: boolean }>({
     canUndo: false,
@@ -299,6 +349,11 @@ export function App() {
   const catalogInputRef = useRef<HTMLInputElement | null>(null);
 
   const projectRef = useRef<AmProject | null>(null);
+  const activeProjectRef = useRef<AmProject | null>(null);
+  const scenePathRef = useRef<string[]>([]);
+  const activeLibraryIdRef = useRef<string | null>(null);
+  const fileNameRef = useRef<string>('');
+  const copiedEffectRef = useRef<AmEffect | null>(null);
   const currentTimeRef = useRef<number>(0);
   const isPlayingRef = useRef<boolean>(false);
   const loopRef = useRef<boolean>(true);
@@ -308,8 +363,21 @@ export function App() {
   const hiddenOverridesRef = useRef<Record<string, boolean>>({});
   const mediaFallbackMapRef = useRef<Map<string, MediaAssetEntry>>(new Map());
   const toastTimerRef = useRef<number | null>(null);
+  const autoSaveTimerRef = useRef<number | null>(null);
+
+  const activeSceneInfo = useMemo(
+    () => (project ? getSceneAtPath(project, scenePath) : null),
+    [project, scenePath],
+  );
+  const activeProject = activeSceneInfo?.project ?? project;
+  const sceneBreadcrumbs = activeSceneInfo?.breadcrumbs ?? [];
 
   projectRef.current = project;
+  activeProjectRef.current = activeProject;
+  scenePathRef.current = scenePath;
+  activeLibraryIdRef.current = activeLibraryId;
+  fileNameRef.current = fileName;
+  copiedEffectRef.current = copiedEffect;
   currentTimeRef.current = currentTimeMs;
   isPlayingRef.current = isPlaying;
   loopRef.current = loop;
@@ -364,7 +432,7 @@ export function App() {
 
   const renderAtTime = useCallback((timeMs: number, playing: boolean) => {
     const renderer = rendererRef.current;
-    const proj = projectRef.current;
+    const proj = activeProjectRef.current;
     if (!renderer || !proj) return;
 
     const totalTime = Math.max(0, proj.scene.totalTime);
@@ -388,13 +456,16 @@ export function App() {
         onAsyncFrameReady: (frameStats) => {
           setStats(frameStats);
         },
+        onAudioDecoded: () => {
+          setWaveformRevision((rev) => rev + 1);
+        },
       });
       rendererRef.current = renderer;
       renderer.resize(540, 960);
       renderer.clear('#ff000000');
 
       const handleVisibilityChange = () => {
-        if (document.hidden || !projectRef.current || isPlayingRef.current || isRecordingRef.current) {
+        if (document.hidden || !activeProjectRef.current || isPlayingRef.current || isRecordingRef.current) {
           return;
         }
         const refreshed = renderer.renderFrame(currentTimeRef.current);
@@ -410,6 +481,35 @@ export function App() {
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : String(err));
     }
+  }, []);
+
+  // Load saved projects & register persisted custom fonts from IndexedDB on boot
+  useEffect(() => {
+    let cancelled = false;
+    const hydrateLibrary = async () => {
+      try {
+        const [projectsList, fontsList] = await Promise.all([
+          listSavedProjects(),
+          listCustomFonts(),
+        ]);
+        if (cancelled) return;
+        setSavedProjects(projectsList);
+        setSavedFonts(fontsList);
+
+        const renderer = rendererRef.current;
+        if (renderer) {
+          for (const font of fontsList) {
+            await renderer.registerImportedFont(font.fileName, font.data);
+          }
+        }
+      } catch {
+        // IndexedDB unavailable in private mode; ignore gracefully
+      }
+    };
+    void hydrateLibrary();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   // Auto-discover local dev assets (/ __local/status & effects-catalog.json)
@@ -454,8 +554,78 @@ export function App() {
     };
   }, [renderAtTime]);
 
+  const ensureActiveLibraryId = useCallback((): string => {
+    if (activeLibraryIdRef.current) return activeLibraryIdRef.current;
+    const id = generateLibraryId('proj');
+    activeLibraryIdRef.current = id;
+    setActiveLibraryId(id);
+    return id;
+  }, []);
+
+  const persistCurrentProjectToLibrary = useCallback(
+    async (opts?: { silent?: boolean }) => {
+      const rootProj = projectRef.current;
+      if (!rootProj) return;
+      setAutoSaveStatus('saving');
+      try {
+        const id = ensureActiveLibraryId();
+        const now = Date.now();
+        const existing = savedProjects.find((p) => p.id === id);
+        const xml = serializeProject(rootProj);
+        const title = rootProj.scene.title || fileNameRef.current || 'Untitled Project';
+        const record: SavedProjectRecord = {
+          id,
+          title,
+          fileName: fileNameRef.current || `${title}.xml`,
+          xml,
+          width: rootProj.scene.width,
+          height: rootProj.scene.height,
+          fps: rootProj.scene.fps,
+          totalTime: rootProj.scene.totalTime,
+          layerCount: rootProj.layers.length,
+          mediaCount: rootProj.media.length,
+          thumbnailDataUrl: captureCanvasThumbnail(canvasRef.current) ?? existing?.thumbnailDataUrl,
+          createdAt: existing?.createdAt ?? now,
+          updatedAt: now,
+        };
+        await saveProjectRecord(record);
+        const refreshed = await listSavedProjects();
+        setSavedProjects(refreshed);
+        setLastSavedAt(now);
+        setAutoSaveStatus('saved');
+        if (!opts?.silent) {
+          showToast(`Saved "${title}" to Library`);
+        }
+      } catch {
+        setAutoSaveStatus('error');
+        if (!opts?.silent) {
+          showToast('Failed to save project to browser Library');
+        }
+      }
+    },
+    [ensureActiveLibraryId, savedProjects, showToast],
+  );
+
+  // Debounced auto-save to IndexedDB whenever project edits occur
+  useEffect(() => {
+    if (!project || !hasEdits) return;
+    if (autoSaveTimerRef.current !== null) {
+      window.clearTimeout(autoSaveTimerRef.current);
+    }
+    autoSaveTimerRef.current = window.setTimeout(() => {
+      autoSaveTimerRef.current = null;
+      void persistCurrentProjectToLibrary({ silent: true });
+    }, 1800);
+    return () => {
+      if (autoSaveTimerRef.current !== null) {
+        window.clearTimeout(autoSaveTimerRef.current);
+        autoSaveTimerRef.current = null;
+      }
+    };
+  }, [project, hasEdits, persistCurrentProjectToLibrary]);
+
   const loadXmlText = useCallback(
-    (xmlText: string, sourceName: string) => {
+    (xmlText: string, sourceName: string, libraryId?: string) => {
       try {
         const parsed = normalizeParsedProject(parseProject(xmlText));
         const renderer = rendererRef.current;
@@ -464,15 +634,24 @@ export function App() {
         setIsPlaying(false);
         setCurrentTimeMs(0);
         currentTimeRef.current = 0;
+        setScenePath([]);
+        scenePathRef.current = [];
         setHiddenOverrides({});
+        hiddenOverridesRef.current = {};
         setSelectedLayerId(parsed.layers[parsed.layers.length - 1]?.id ?? null);
         historyRef.current = new EditorHistory<AmProject>(parsed, 120);
         setHistoryMeta({ canUndo: false, canRedo: false });
         setHasEdits(false);
         setProject(parsed);
         projectRef.current = parsed;
+        activeProjectRef.current = parsed;
         setRawXml(xmlText);
         setFileName(sourceName);
+        fileNameRef.current = sourceName;
+        const resolvedId = libraryId ?? generateLibraryId('proj');
+        setActiveLibraryId(resolvedId);
+        activeLibraryIdRef.current = resolvedId;
+        setAutoSaveStatus(libraryId ? 'saved' : 'idle');
         setErrorMessage('');
 
         if (renderer) {
@@ -566,9 +745,9 @@ export function App() {
 
   // Playback requestAnimationFrame loop
   useEffect(() => {
-    if (!isPlaying || isRecording || !project) return;
+    if (!isPlaying || isRecording || !activeProject) return;
 
-    const totalTime = Math.max(0, project.scene.totalTime);
+    const totalTime = Math.max(0, activeProject.scene.totalTime);
     if (totalTime <= 0) {
       setIsPlaying(false);
       return;
@@ -610,11 +789,11 @@ export function App() {
       cancelAnimationFrame(rafId);
       rendererRef.current?.syncAudio(currentTimeRef.current, false, playbackRateRef.current);
     };
-  }, [isPlaying, isRecording, project, renderAtTime]);
+  }, [isPlaying, isRecording, activeProject, renderAtTime]);
 
   const handleSeek = useCallback(
     (timeMs: number) => {
-      const proj = projectRef.current;
+      const proj = activeProjectRef.current;
       if (!proj) return;
       const total = Math.max(0, proj.scene.totalTime);
       const clamped = Math.min(total, Math.max(0, timeMs));
@@ -626,7 +805,7 @@ export function App() {
   );
 
   const handleTogglePlay = useCallback(() => {
-    const proj = projectRef.current;
+    const proj = activeProjectRef.current;
     if (!proj || isRecordingRef.current) return;
     if (!isPlayingRef.current && proj.scene.totalTime > 0 && currentTimeRef.current >= proj.scene.totalTime) {
       currentTimeRef.current = 0;
@@ -637,7 +816,7 @@ export function App() {
 
   const handleStepFrame = useCallback(
     (deltaFrames: number) => {
-      const proj = projectRef.current;
+      const proj = activeProjectRef.current;
       if (!proj || isRecordingRef.current) return;
       setIsPlaying(false);
       const fps = proj.scene.fps > 0 ? proj.scene.fps : 60;
@@ -656,7 +835,7 @@ export function App() {
   }, [handleSeek]);
 
   const handleJumpEnd = useCallback(() => {
-    const proj = projectRef.current;
+    const proj = activeProjectRef.current;
     if (!proj || isRecordingRef.current) return;
     setIsPlaying(false);
     handleSeek(proj.scene.totalTime);
@@ -701,6 +880,12 @@ export function App() {
       const renderer = rendererRef.current;
       if (!renderer) return;
       const entry = await renderer.linkMediaFile(uri, file, file.name);
+      // Persist user-linked media blob to IndexedDB for auto-relink on reload
+      if (projectRef.current) {
+        const projId = ensureActiveLibraryId();
+        void saveProjectMediaBlob(projId, uri, file.name, file).catch(() => {});
+        setHasEdits(true);
+      }
       // Ensure UI updates cleanly both with real renderer and stub
       const normalizedEntry: MediaAssetEntry = {
         ...entry,
@@ -710,11 +895,11 @@ export function App() {
       };
       mediaFallbackMapRef.current.set(uri, normalizedEntry);
       syncMediaAssetsFromRenderer(projectRef.current);
-      if (projectRef.current) {
+      if (activeProjectRef.current) {
         renderAtTime(currentTimeRef.current, isPlayingRef.current);
       }
     },
-    [renderAtTime, syncMediaAssetsFromRenderer],
+    [ensureActiveLibraryId, renderAtTime, syncMediaAssetsFromRenderer],
   );
 
   const handleAutoMatchFiles = useCallback(
@@ -746,6 +931,7 @@ export function App() {
 
       let matched = 0;
       const unmatched: string[] = [];
+      const projId = ensureActiveLibraryId();
 
       for (const file of files) {
         const lowerName = file.name.trim().toLowerCase();
@@ -756,6 +942,7 @@ export function App() {
         }
         for (const uri of targetUris) {
           const entry = await renderer.linkMediaFile(uri, file, file.name);
+          void saveProjectMediaBlob(projId, uri, file.name, file).catch(() => {});
           mediaFallbackMapRef.current.set(uri, {
             ...entry,
             status: entry.status === 'missing' ? 'linked' : entry.status,
@@ -766,11 +953,12 @@ export function App() {
         matched += 1;
       }
 
+      if (matched > 0) setHasEdits(true);
       syncMediaAssetsFromRenderer(proj);
       renderAtTime(currentTimeRef.current, isPlayingRef.current);
       return { matched, unmatched };
     },
-    [renderAtTime, syncMediaAssetsFromRenderer],
+    [ensureActiveLibraryId, renderAtTime, syncMediaAssetsFromRenderer],
   );
 
   const handleDropMediaFilesOnStage = useCallback(
@@ -841,25 +1029,37 @@ export function App() {
   }, []);
 
   const applyEditedProject = useCallback(
-    (next: AmProject, recordHistory: boolean, txKey?: string) => {
+    (nextRoot: AmProject, recordHistory: boolean, txKey?: string) => {
       if (recordHistory) {
         if (!historyRef.current) {
-          historyRef.current = new EditorHistory<AmProject>(next, 120);
+          historyRef.current = new EditorHistory<AmProject>(nextRoot, 120);
         } else {
-          historyRef.current.push(next, txKey);
+          historyRef.current.push(nextRoot, txKey);
         }
         syncHistoryMeta();
       }
       setHasEdits(true);
-      setProject(next);
-      projectRef.current = next;
+      setProject(nextRoot);
+      projectRef.current = nextRoot;
+
+      // Resolve active scene at current drill-down path (pop back to root if group was removed by Undo)
+      let resolvedPath = scenePathRef.current;
+      let nextSceneInfo = getSceneAtPath(nextRoot, resolvedPath);
+      if (!nextSceneInfo && resolvedPath.length > 0) {
+        resolvedPath = [];
+        scenePathRef.current = [];
+        setScenePath([]);
+        nextSceneInfo = getSceneAtPath(nextRoot, []);
+      }
+      const nextActive = nextSceneInfo?.project ?? nextRoot;
+      activeProjectRef.current = nextActive;
 
       const renderer = rendererRef.current;
       if (renderer) {
-        renderer.updateProject(next);
+        renderer.updateProject(nextActive);
         const clamped =
-          next.scene.totalTime > 0
-            ? Math.min(next.scene.totalTime, Math.max(0, currentTimeRef.current))
+          nextActive.scene.totalTime > 0
+            ? Math.min(nextActive.scene.totalTime, Math.max(0, currentTimeRef.current))
             : 0;
         if (clamped !== currentTimeRef.current) {
           currentTimeRef.current = clamped;
@@ -871,15 +1071,61 @@ export function App() {
         setStats(frameStats);
         setLayerStates(states);
       }
+      syncMediaAssetsFromRenderer(nextRoot);
     },
-    [syncHistoryMeta],
+    [syncHistoryMeta, syncMediaAssetsFromRenderer],
   );
 
   const commitProjectEdit = useCallback(
-    (next: AmProject, txKey?: string) => {
-      applyEditedProject(next, true, txKey);
+    (nextRoot: AmProject, txKey?: string) => {
+      applyEditedProject(nextRoot, true, txKey);
     },
     [applyEditedProject],
+  );
+
+  const commitActiveSceneEdit = useCallback(
+    (updater: (sub: AmProject) => AmProject, txKey?: string) => {
+      const root = projectRef.current;
+      if (!root) return;
+      const path = scenePathRef.current;
+      const nextRoot = path.length === 0 ? updater(root) : updateSceneAtPath(root, path, updater);
+      commitProjectEdit(nextRoot, txKey);
+    },
+    [commitProjectEdit],
+  );
+
+  const navigateScenePath = useCallback(
+    (nextPath: string[]) => {
+      const root = projectRef.current;
+      if (!root) return;
+      const info = getSceneAtPath(root, nextPath);
+      if (!info) return;
+
+      setIsPlaying(false);
+      setScenePath(nextPath);
+      scenePathRef.current = nextPath;
+      activeProjectRef.current = info.project;
+      setHiddenOverrides({});
+      hiddenOverridesRef.current = {};
+      setCurrentTimeMs(0);
+      currentTimeRef.current = 0;
+      setSelectedLayerId(info.project.layers[info.project.layers.length - 1]?.id ?? null);
+
+      const renderer = rendererRef.current;
+      if (renderer) {
+        renderer.updateProject(info.project);
+        // Clear stale layer visibility overrides from the previous scene scope
+        for (const l of info.project.layers) {
+          renderer.setLayerVisibilityOverride(l.id, null);
+        }
+        const frameStats = renderer.renderFrame(0);
+        const states = renderer.getLayerStates(0);
+        renderer.syncAudio(0, false, playbackRateRef.current);
+        setStats(frameStats);
+        setLayerStates(states);
+      }
+    },
+    [],
   );
 
   const handleUndo = useCallback(() => {
@@ -924,16 +1170,26 @@ export function App() {
     setIsPlaying(false);
     setCurrentTimeMs(0);
     currentTimeRef.current = 0;
+    setScenePath([]);
+    scenePathRef.current = [];
     setHiddenOverrides({});
+    hiddenOverridesRef.current = {};
     setSelectedLayerId(withStarter.layerId);
     historyRef.current = new EditorHistory<AmProject>(proj, 120);
     setHistoryMeta({ canUndo: false, canRedo: false });
     setHasEdits(true);
     setProject(proj);
     projectRef.current = proj;
+    activeProjectRef.current = proj;
     setRawXml(null);
     setFileName('untitled.xml');
+    fileNameRef.current = 'untitled.xml';
+    const newId = generateLibraryId('proj');
+    setActiveLibraryId(newId);
+    activeLibraryIdRef.current = newId;
+    setAutoSaveStatus('idle');
     setErrorMessage('');
+    setShowLibraryModal(false);
 
     if (renderer) {
       if (catalog) renderer.setCatalog(catalog);
@@ -950,141 +1206,337 @@ export function App() {
     showToast('Created blank 1080×1920 · 60fps project');
   }, [catalog, checkerboard, muted, showToast, syncMediaAssetsFromRenderer]);
 
+  const handleAddMediaFilesAsLayers = useCallback(
+    async (files: File[]) => {
+      const renderer = rendererRef.current;
+      const root = projectRef.current;
+      if (!renderer || !root || files.length === 0) return;
+
+      const projId = ensureActiveLibraryId();
+      let lastAddedLayerId: string | null = null;
+      let addedCount = 0;
+
+      for (const file of files) {
+        try {
+          const uri = `local://${generateLibraryId('media')}/${encodeURIComponent(file.name)}`;
+          const entry = await renderer.linkMediaFile(uri, file, file.name);
+          void saveProjectMediaBlob(projId, uri, file.name, file).catch(() => {});
+
+          const kind =
+            entry.kind === 'audio' || entry.kind === 'video' || entry.kind === 'image'
+              ? entry.kind
+              : inferMediaKind(file.type || file.name) === 'audio'
+                ? 'audio'
+                : inferMediaKind(file.type || file.name) === 'video'
+                  ? 'video'
+                  : 'image';
+
+          mediaFallbackMapRef.current.set(uri, {
+            ...entry,
+            status: 'linked',
+            fileName: file.name,
+            kind,
+          });
+
+          let createdId = '';
+          commitActiveSceneEdit((sub) => {
+            const res = addMediaLayer(sub, {
+              kind,
+              uri,
+              fileName: file.name,
+              width: entry.width || undefined,
+              height: entry.height || undefined,
+              durationMs: entry.durationMs,
+              startTimeMs: Math.round(currentTimeRef.current),
+              mimeType: file.type || undefined,
+            });
+            createdId = res.layerId;
+            return res.project;
+          });
+          if (createdId) {
+            lastAddedLayerId = createdId;
+            addedCount += 1;
+          }
+        } catch (err) {
+          setErrorMessage(
+            `Failed to import "${file.name}": ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
+
+      if (lastAddedLayerId) {
+        setSelectedLayerId(lastAddedLayerId);
+      }
+      if (addedCount > 0) {
+        showToast(`Imported ${addedCount} media layer${addedCount > 1 ? 's' : ''}`);
+      }
+    },
+    [commitActiveSceneEdit, ensureActiveLibraryId, showToast],
+  );
+
+  const handleOpenSavedProject = useCallback(
+    async (record: SavedProjectRecord) => {
+      loadXmlText(record.xml, record.fileName, record.id);
+      setShowLibraryModal(false);
+
+      const renderer = rendererRef.current;
+      if (!renderer) return;
+      try {
+        const blobs = await listProjectMediaBlobs(record.id);
+        let relinked = 0;
+        for (const item of blobs) {
+          const entry = await renderer.linkMediaFile(item.uri, item.blob, item.fileName);
+          mediaFallbackMapRef.current.set(item.uri, {
+            ...entry,
+            status: 'linked',
+            fileName: item.fileName,
+          });
+          relinked += 1;
+        }
+        if (relinked > 0 && projectRef.current) {
+          syncMediaAssetsFromRenderer(projectRef.current);
+          renderAtTime(currentTimeRef.current, false);
+          showToast(`Opened "${record.title}" (auto-relinked ${relinked} media file${relinked > 1 ? 's' : ''})`);
+        }
+      } catch {
+        // Ignore media restore errors; user can still relink manually
+      }
+    },
+    [loadXmlText, renderAtTime, showToast, syncMediaAssetsFromRenderer],
+  );
+
+  const handleDuplicateSavedProject = useCallback(
+    async (record: SavedProjectRecord) => {
+      const now = Date.now();
+      const dup: SavedProjectRecord = {
+        ...record,
+        id: generateLibraryId('proj'),
+        title: `${record.title} Copy`,
+        createdAt: now,
+        updatedAt: now,
+      };
+      await saveProjectRecord(dup);
+      const blobs = await listProjectMediaBlobs(record.id);
+      for (const b of blobs) {
+        await saveProjectMediaBlob(dup.id, b.uri, b.fileName, b.blob);
+      }
+      setSavedProjects(await listSavedProjects());
+      showToast(`Duplicated "${record.title}"`);
+    },
+    [showToast],
+  );
+
+  const handleDeleteSavedProject = useCallback(
+    async (id: string) => {
+      await deleteSavedProject(id);
+      setSavedProjects(await listSavedProjects());
+      if (activeLibraryIdRef.current === id) {
+        const nextId = generateLibraryId('proj');
+        setActiveLibraryId(nextId);
+        activeLibraryIdRef.current = nextId;
+        setAutoSaveStatus('idle');
+      }
+      showToast('Deleted project from Library');
+    },
+    [showToast],
+  );
+
+  const handleUploadFonts = useCallback(
+    async (files: File[]) => {
+      const renderer = rendererRef.current;
+      let loadedCount = 0;
+      for (const file of files) {
+        try {
+          const saved = await saveCustomFont(file);
+          if (renderer) {
+            await renderer.registerImportedFont(saved.fileName, saved.data);
+          }
+          loadedCount += 1;
+        } catch (err) {
+          setErrorMessage(
+            `Failed to load font "${file.name}": ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
+      setSavedFonts(await listCustomFonts());
+      if (loadedCount > 0) {
+        showToast(`Loaded ${loadedCount} custom font${loadedCount > 1 ? 's' : ''}`);
+      }
+    },
+    [showToast],
+  );
+
+  const handleDeleteFont = useCallback(
+    async (id: string) => {
+      await deleteCustomFont(id);
+      setSavedFonts(await listCustomFonts());
+      showToast('Removed custom font');
+    },
+    [showToast],
+  );
+
+  const handleApplyFontToSelectedText = useCallback(
+    (font: SavedFontRecord) => {
+      const proj = activeProjectRef.current;
+      if (!proj || !selectedLayerId) return;
+      const layer = proj.layers.find((l) => l.id === selectedLayerId);
+      if (!layer || layer.tag !== 'text') return;
+      commitActiveSceneEdit((sub) => updateLayerText(sub, layer.id, { font: font.amFontUri }));
+      setShowLibraryModal(false);
+      showToast(`Applied font "${font.name}"`);
+    },
+    [commitActiveSceneEdit, selectedLayerId, showToast],
+  );
+
+  const customFontOptions = useMemo<CustomFontOption[]>(
+    () =>
+      savedFonts.map((f) => ({
+        id: f.id,
+        name: f.name,
+        fileName: f.fileName,
+        amFontUri: f.amFontUri,
+      })),
+    [savedFonts],
+  );
+
   const editorActions = useMemo<ProjectEditorActions>(
     () => ({
       addLayer(preset: NewLayerPreset) {
-        const proj = projectRef.current;
-        if (!proj) return;
-        const { project: next, layerId } = addLayer(proj, preset, Math.round(currentTimeRef.current));
-        commitProjectEdit(next);
-        setSelectedLayerId(layerId);
+        if (!activeProjectRef.current) return;
+        let createdId = '';
+        commitActiveSceneEdit((sub) => {
+          const res = addLayer(sub, preset, Math.round(currentTimeRef.current));
+          createdId = res.layerId;
+          return res.project;
+        });
+        if (createdId) setSelectedLayerId(createdId);
         showToast(`Added ${preset} layer`);
       },
       duplicateLayer(layerId: string) {
-        const proj = projectRef.current;
-        if (!proj) return;
-        const res = duplicateLayer(proj, layerId);
-        if (!res) return;
-        commitProjectEdit(res.project);
-        setSelectedLayerId(res.layerId);
-        showToast('Duplicated layer');
+        if (!activeProjectRef.current) return;
+        let createdId = '';
+        commitActiveSceneEdit((sub) => {
+          const res = duplicateLayer(sub, layerId);
+          if (!res) return sub;
+          createdId = res.layerId;
+          return res.project;
+        });
+        if (createdId) {
+          setSelectedLayerId(createdId);
+          showToast('Duplicated layer');
+        }
       },
       deleteLayer(layerId: string) {
-        const proj = projectRef.current;
-        if (!proj) return;
-        const next = deleteLayer(proj, layerId);
-        commitProjectEdit(next);
-        setSelectedLayerId((cur) =>
-          cur === layerId ? (next.layers[next.layers.length - 1]?.id ?? null) : cur,
-        );
+        if (!activeProjectRef.current) return;
+        let fallbackSelection: string | null = null;
+        commitActiveSceneEdit((sub) => {
+          const next = deleteLayer(sub, layerId);
+          fallbackSelection = next.layers[next.layers.length - 1]?.id ?? null;
+          return next;
+        });
+        setSelectedLayerId((cur) => (cur === layerId ? fallbackSelection : cur));
         showToast('Deleted layer');
       },
       reorderLayer(layerId: string, direction) {
-        const proj = projectRef.current;
-        if (!proj) return;
-        const next = reorderLayer(proj, layerId, direction);
-        commitProjectEdit(next);
+        commitActiveSceneEdit((sub) => reorderLayer(sub, layerId, direction));
       },
       updateLayerMeta(layerId, patch, txKey) {
-        const proj = projectRef.current;
-        if (!proj) return;
-        commitProjectEdit(updateLayerMeta(proj, layerId, patch), txKey);
+        commitActiveSceneEdit((sub) => updateLayerMeta(sub, layerId, patch), txKey);
       },
       updateLayerText(layerId, patch, txKey) {
-        const proj = projectRef.current;
-        if (!proj) return;
-        commitProjectEdit(updateLayerText(proj, layerId, patch), txKey);
+        commitActiveSceneEdit((sub) => updateLayerText(sub, layerId, patch), txKey);
       },
       updateLayerTiming(layerId, startTime, endTime, preserveKeyframesInSceneTime, txKey) {
-        const proj = projectRef.current;
-        if (!proj) return;
-        commitProjectEdit(
-          updateLayerTiming(proj, layerId, startTime, endTime, preserveKeyframesInSceneTime),
+        commitActiveSceneEdit(
+          (sub) =>
+            updateLayerTiming(sub, layerId, startTime, endTime, preserveKeyframesInSceneTime),
           txKey,
         );
       },
       splitLayerAtTime(layerId, splitTimeMs) {
-        const proj = projectRef.current;
-        if (!proj) return;
-        const res = splitLayerAtTime(proj, layerId, splitTimeMs);
-        if (!res) {
+        const subProj = activeProjectRef.current;
+        if (!subProj) return;
+        const preview = splitLayerAtTime(subProj, layerId, splitTimeMs);
+        if (!preview) {
           showToast('Move playhead strictly inside layer bounds to split');
           return;
         }
-        commitProjectEdit(res.project);
-        setSelectedLayerId(res.secondLayerId);
+        commitActiveSceneEdit(() => preview.project);
+        setSelectedLayerId(preview.secondLayerId);
         showToast(`Split layer at ${Math.round(splitTimeMs)} ms`);
       },
       updateTransformProp(layerId, prop, value, txKey) {
-        const proj = projectRef.current;
-        if (!proj) return;
-        const layer = proj.layers.find((l) => l.id === layerId);
+        const subProj = activeProjectRef.current;
+        if (!subProj) return;
+        const layer = subProj.layers.find((l) => l.id === layerId);
         if (!layer) return;
         const t = layerFractionalTime(layer, currentTimeRef.current);
-        commitProjectEdit(updateTransformPropertyAtTime(proj, layerId, prop, t, value), txKey);
+        commitActiveSceneEdit(
+          (sub) => updateTransformPropertyAtTime(sub, layerId, prop, t, value),
+          txKey,
+        );
       },
       toggleTransformKeyframe(layerId, prop, evaluatedValue) {
-        const proj = projectRef.current;
-        if (!proj) return;
-        const layer = proj.layers.find((l) => l.id === layerId);
+        const subProj = activeProjectRef.current;
+        if (!subProj) return;
+        const layer = subProj.layers.find((l) => l.id === layerId);
         if (!layer) return;
         const t = layerFractionalTime(layer, currentTimeRef.current);
-        commitProjectEdit(toggleTransformKeyframeAtTime(proj, layerId, prop, t, evaluatedValue));
+        commitActiveSceneEdit((sub) =>
+          toggleTransformKeyframeAtTime(sub, layerId, prop, t, evaluatedValue),
+        );
       },
       updateFillColor(layerId, color, txKey) {
-        const proj = projectRef.current;
-        if (!proj) return;
-        const layer = proj.layers.find((l) => l.id === layerId);
+        const subProj = activeProjectRef.current;
+        if (!subProj) return;
+        const layer = subProj.layers.find((l) => l.id === layerId);
         if (!layer) return;
         const t = layerFractionalTime(layer, currentTimeRef.current);
-        commitProjectEdit(updateFillColorAtTime(proj, layerId, t, color), txKey);
+        commitActiveSceneEdit((sub) => updateFillColorAtTime(sub, layerId, t, color), txKey);
       },
       toggleFillColorKeyframe(layerId, evaluatedColor) {
-        const proj = projectRef.current;
-        if (!proj) return;
-        const layer = proj.layers.find((l) => l.id === layerId);
+        const subProj = activeProjectRef.current;
+        if (!subProj) return;
+        const layer = subProj.layers.find((l) => l.id === layerId);
         if (!layer) return;
         const t = layerFractionalTime(layer, currentTimeRef.current);
-        commitProjectEdit(toggleFillColorKeyframeAtTime(proj, layerId, t, evaluatedColor));
+        commitActiveSceneEdit((sub) =>
+          toggleFillColorKeyframeAtTime(sub, layerId, t, evaluatedColor),
+        );
       },
       openAddEffectModal(layerId) {
         setAddEffectLayerId(layerId);
       },
       removeEffect(layerId, effectIndex) {
-        const proj = projectRef.current;
-        if (!proj) return;
-        commitProjectEdit(removeEffectFromLayer(proj, layerId, effectIndex));
+        commitActiveSceneEdit((sub) => removeEffectFromLayer(sub, layerId, effectIndex));
       },
       toggleEffectHidden(layerId, effectIndex) {
-        const proj = projectRef.current;
-        if (!proj) return;
-        commitProjectEdit(toggleEffectHidden(proj, layerId, effectIndex));
+        commitActiveSceneEdit((sub) => toggleEffectHidden(sub, layerId, effectIndex));
       },
       reorderEffect(layerId, fromIndex, toIndex) {
-        const proj = projectRef.current;
-        if (!proj) return;
-        commitProjectEdit(reorderEffectOnLayer(proj, layerId, fromIndex, toIndex));
+        commitActiveSceneEdit((sub) => reorderEffectOnLayer(sub, layerId, fromIndex, toIndex));
       },
       updateEffectParam(layerId, effectIndex, propName, rawType, value, txKey) {
-        const proj = projectRef.current;
-        if (!proj) return;
-        const layer = proj.layers.find((l) => l.id === layerId);
+        const subProj = activeProjectRef.current;
+        if (!subProj) return;
+        const layer = subProj.layers.find((l) => l.id === layerId);
         if (!layer) return;
         const t = layerFractionalTime(layer, currentTimeRef.current);
-        commitProjectEdit(
-          updateEffectPropertyAtTime(proj, layerId, effectIndex, propName, rawType, t, value),
+        commitActiveSceneEdit(
+          (sub) =>
+            updateEffectPropertyAtTime(sub, layerId, effectIndex, propName, rawType, t, value),
           txKey,
         );
       },
       toggleEffectParamKeyframe(layerId, effectIndex, propName, rawType, evaluatedValue) {
-        const proj = projectRef.current;
-        if (!proj) return;
-        const layer = proj.layers.find((l) => l.id === layerId);
+        const subProj = activeProjectRef.current;
+        if (!subProj) return;
+        const layer = subProj.layers.find((l) => l.id === layerId);
         if (!layer) return;
         const t = layerFractionalTime(layer, currentTimeRef.current);
-        commitProjectEdit(
+        commitActiveSceneEdit((sub) =>
           toggleEffectPropertyKeyframeAtTime(
-            proj,
+            sub,
             layerId,
             effectIndex,
             propName,
@@ -1098,8 +1550,6 @@ export function App() {
         setCurveTarget(target);
       },
       deleteKeyframe(layerId, targetKind, propName, kfIndex, effectIndex) {
-        const proj = projectRef.current;
-        if (!proj) return;
         if (targetKind === 'transform') {
           if (
             propName === 'location' ||
@@ -1109,31 +1559,88 @@ export function App() {
             propName === 'skew' ||
             propName === 'opacity'
           ) {
-            commitProjectEdit(deleteTransformKeyframe(proj, layerId, propName, kfIndex));
+            commitActiveSceneEdit((sub) =>
+              deleteTransformKeyframe(sub, layerId, propName, kfIndex),
+            );
           }
         } else if (effectIndex !== undefined) {
-          commitProjectEdit(
-            deleteEffectPropertyKeyframe(proj, layerId, effectIndex, propName, kfIndex),
+          commitActiveSceneEdit((sub) =>
+            deleteEffectPropertyKeyframe(sub, layerId, effectIndex, propName, kfIndex),
           );
         }
       },
       toggleBookmarkAtTime(timeMs) {
-        const proj = projectRef.current;
-        if (!proj) return;
-        commitProjectEdit(toggleBookmark(proj, timeMs));
+        commitActiveSceneEdit((sub) => toggleBookmark(sub, timeMs));
       },
       openSceneSettings() {
         setShowSceneSettings(true);
       },
+      addMediaFilesAsLayers: handleAddMediaFilesAsLayers,
+      copiedEffect,
+      copyEffect(effect) {
+        const clone = structuredClone(effect);
+        setCopiedEffect(clone);
+        copiedEffectRef.current = clone;
+        showToast(`Copied effect "${effect.id.split('.').pop() || effect.id}"`);
+      },
+      pasteEffect(layerId) {
+        const fx = copiedEffectRef.current;
+        if (!fx) return;
+        commitActiveSceneEdit((sub) => pasteEffectToLayer(sub, layerId, fx));
+        showToast(`Pasted effect "${fx.id.split('.').pop() || fx.id}"`);
+      },
+      copiedCurve,
+      copyCurve(easing) {
+        setCopiedCurve(easing);
+        showToast('Copied easing curve');
+      },
+      groupLayers(layerIds, label) {
+        if (!activeProjectRef.current || layerIds.length === 0) return;
+        let createdGroupId = '';
+        commitActiveSceneEdit((sub) => {
+          const res = createEmbedSceneGroup(sub, layerIds, label);
+          createdGroupId = res.groupId;
+          return res.project;
+        });
+        if (createdGroupId) {
+          setSelectedLayerId(createdGroupId);
+          showToast('Created EmbedScene Group');
+        }
+      },
+      ungroupEmbedScene(layerId) {
+        commitActiveSceneEdit((sub) => ungroupEmbedScene(sub, layerId));
+        showToast('Ungrouped EmbedScene');
+      },
+      enterEmbedScene(layerId) {
+        const nextPath = [...scenePathRef.current, layerId];
+        navigateScenePath(nextPath);
+      },
+      exitEmbedSceneToDepth(depth) {
+        const clampedDepth = Math.max(0, Math.min(scenePathRef.current.length, depth));
+        navigateScenePath(scenePathRef.current.slice(0, clampedDepth));
+      },
+      sceneBreadcrumbs,
+      customFonts: customFontOptions,
+      openFontManager() {
+        setShowLibraryModal(true);
+      },
     }),
-    [commitProjectEdit, showToast],
+    [
+      commitActiveSceneEdit,
+      copiedCurve,
+      copiedEffect,
+      customFontOptions,
+      handleAddMediaFilesAsLayers,
+      navigateScenePath,
+      sceneBreadcrumbs,
+      showToast,
+    ],
   );
 
   const handleApplyCurveEasing = useCallback(
     (easing: string) => {
-      const proj = projectRef.current;
       const target = curveTarget;
-      if (!proj || !target) return;
+      if (!activeProjectRef.current || !target) return;
       if (target.targetKind === 'transform') {
         const p = target.propName;
         if (
@@ -1144,14 +1651,16 @@ export function App() {
           p === 'skew' ||
           p === 'opacity'
         ) {
-          commitProjectEdit(updateTransformEasing(proj, target.layerId, p, target.kfIndex, easing));
+          commitActiveSceneEdit((sub) =>
+            updateTransformEasing(sub, target.layerId, p, target.kfIndex, easing),
+          );
         }
       } else if (target.effectIndex !== undefined) {
-        commitProjectEdit(
+        commitActiveSceneEdit((sub) =>
           updateEffectPropertyEasing(
-            proj,
+            sub,
             target.layerId,
-            target.effectIndex,
+            target.effectIndex!,
             target.propName,
             target.kfIndex,
             easing,
@@ -1161,33 +1670,31 @@ export function App() {
       setCurveTarget(null);
       showToast(`Updated easing curve`);
     },
-    [commitProjectEdit, curveTarget, showToast],
+    [commitActiveSceneEdit, curveTarget, showToast],
   );
 
   const handleSelectAddEffect = useCallback(
     (entry: EffectCatalogEntry) => {
-      const proj = projectRef.current;
       const layerId = addEffectLayerId;
-      if (!proj || !layerId) return;
+      if (!activeProjectRef.current || !layerId) return;
       const defaultProps = entry.params
         .map(catalogParamToProperty)
         .filter((p): p is AmProperty => p !== null);
-      commitProjectEdit(addEffectToLayer(proj, layerId, entry.id, defaultProps));
+      commitActiveSceneEdit((sub) => addEffectToLayer(sub, layerId, entry.id, defaultProps));
       setAddEffectLayerId(null);
       showToast(`Added "${entry.name || entry.id}"`);
     },
-    [addEffectLayerId, commitProjectEdit, showToast],
+    [addEffectLayerId, commitActiveSceneEdit, showToast],
   );
 
   const handleApplySceneSettings = useCallback(
     (patch: SceneSettingsPatch) => {
-      const proj = projectRef.current;
-      if (!proj) return;
-      commitProjectEdit(updateSceneSettings(proj, patch));
+      if (!activeProjectRef.current) return;
+      commitActiveSceneEdit((sub) => updateSceneSettings(sub, patch));
       setShowSceneSettings(false);
       showToast('Updated scene settings');
     },
-    [commitProjectEdit, showToast],
+    [commitActiveSceneEdit, showToast],
   );
 
   const selectedLayerState = useMemo(
@@ -1215,6 +1722,10 @@ export function App() {
           setShowMediaModal(false);
           return;
         }
+        if (showLibraryModal) {
+          setShowLibraryModal(false);
+          return;
+        }
         if (showExportPanel && !isRecordingRef.current) {
           setShowExportPanel(false);
           return;
@@ -1237,6 +1748,7 @@ export function App() {
         addEffectLayerId ||
         showSceneSettings ||
         showMediaModal ||
+        showLibraryModal ||
         showExportPanel ||
         isRecordingRef.current
       ) {
@@ -1288,6 +1800,7 @@ export function App() {
     addEffectLayerId,
     showSceneSettings,
     showMediaModal,
+    showLibraryModal,
     showExportPanel,
     handleUndo,
     handleRedo,
@@ -1388,6 +1901,15 @@ export function App() {
           <button
             type="button"
             className="wm-btn"
+            onClick={() => setShowLibraryModal(true)}
+            title="Open saved projects & custom fonts (IndexedDB)"
+          >
+            Library{savedProjects.length > 0 ? ` (${savedProjects.length})` : ''}
+          </button>
+
+          <button
+            type="button"
+            className="wm-btn"
             onClick={handleCreateBlankProject}
             title="Create a new blank Alight Motion project"
           >
@@ -1475,8 +1997,8 @@ export function App() {
       <main className="wm-workspace">
         <ViewportStage
           canvasRef={canvasRef}
-          project={project}
-          projectName={project?.scene.title || fileName}
+          project={activeProject}
+          projectName={activeProject?.scene.title || fileName}
           stats={stats}
           currentTimeMs={currentTimeMs}
           checkerboard={checkerboard}
@@ -1494,7 +2016,7 @@ export function App() {
         />
 
         <LayerInspector
-          project={project}
+          project={activeProject}
           catalog={catalog}
           layerStates={layerStates}
           currentTimeMs={currentTimeMs}
@@ -1509,7 +2031,7 @@ export function App() {
 
       {/* Bottom NLE Timeline Dock */}
       <TimelineBar
-        project={project}
+        project={activeProject}
         currentTimeMs={currentTimeMs}
         isPlaying={isPlaying}
         loop={loop}
@@ -1518,6 +2040,10 @@ export function App() {
         selectedLayerId={selectedLayerId}
         hiddenOverrides={hiddenOverrides}
         editor={editorActions}
+        getAudioWaveform={(uri, buckets) =>
+          rendererRef.current?.getAudioWaveform(uri, buckets) ?? null
+        }
+        waveformRevision={waveformRevision}
         onSeek={handleSeek}
         onTogglePlay={handleTogglePlay}
         onStepFrame={handleStepFrame}
@@ -1544,8 +2070,8 @@ export function App() {
       {/* Export Modal Panel */}
       <ExportPanel
         open={showExportPanel}
-        project={project}
-        rawXml={hasEdits ? null : rawXml}
+        project={activeProject}
+        rawXml={hasEdits || scenePath.length > 0 ? null : rawXml}
         fileName={fileName}
         canvasRef={canvasRef}
         rendererRef={rendererRef}
@@ -1553,13 +2079,18 @@ export function App() {
         onClose={() => setShowExportPanel(false)}
         onRecordingChange={handleRecordingChange}
         onSeek={handleSeek}
-        onSerializeXml={serializeProject}
+        onSerializeXml={(p) => serializeProject(projectRef.current ?? p)}
       />
 
       {/* Easing & Cubic Bezier Curve Graph Editor */}
       <CurveEditorModal
         open={curveTarget !== null}
         target={curveTarget}
+        copiedCurve={copiedCurve}
+        onCopyCurve={(easing) => {
+          setCopiedCurve(easing);
+          showToast('Copied easing curve');
+        }}
         onApply={handleApplyCurveEasing}
         onClose={() => setCurveTarget(null)}
       />
@@ -1575,9 +2106,35 @@ export function App() {
       {/* Scene Settings Modal */}
       <SceneSettingsModal
         open={showSceneSettings}
-        project={project}
+        project={activeProject}
         onApply={handleApplySceneSettings}
         onClose={() => setShowSceneSettings(false)}
+      />
+
+      {/* IndexedDB Project Library & Custom Fonts Modal */}
+      <ProjectLibraryModal
+        open={showLibraryModal}
+        activeProjectId={activeLibraryId}
+        hasActiveProject={project !== null}
+        projects={savedProjects}
+        fonts={savedFonts}
+        selectedLayerIsText={
+          Boolean(
+            selectedLayerId &&
+              activeProject?.layers.find((l) => l.id === selectedLayerId)?.tag === 'text',
+          )
+        }
+        autoSaveStatus={autoSaveStatus}
+        lastSavedAt={lastSavedAt}
+        onClose={() => setShowLibraryModal(false)}
+        onOpenProject={handleOpenSavedProject}
+        onSaveCurrentNow={() => persistCurrentProjectToLibrary({ silent: false })}
+        onDuplicateProject={handleDuplicateSavedProject}
+        onDeleteProject={handleDeleteSavedProject}
+        onCreateNewProject={handleCreateBlankProject}
+        onUploadFonts={handleUploadFonts}
+        onDeleteFont={handleDeleteFont}
+        onApplyFontToSelectedText={handleApplyFontToSelectedText}
       />
 
       {/* Floating Toasts / Errors */}

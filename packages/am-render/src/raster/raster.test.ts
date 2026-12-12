@@ -1,5 +1,9 @@
-import { describe, expect, it } from 'vitest';
-import type { AmEvaluatedContour, Vec2 } from '@web-motion/am-core';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { AmEvaluatedContour, AmLayer, Vec2 } from '@web-motion/am-core';
+import {
+  AmAudioEngine,
+  computeWaveformPeaks,
+} from '../audio/audioEngine.js';
 import {
   buildBuiltinShapeContours,
   computeContoursBounds,
@@ -274,5 +278,367 @@ describe('trimContoursByProgress', () => {
     const rect = buildBuiltinShapeContours('.rect', { size: { x: 50, y: 50 } })!;
     expect(trimContoursByProgress(rect, 0.5, 0.5)).toEqual([]);
     expect(trimContoursByProgress(rect, 0.8, 0.2)).toEqual([]);
+  });
+});
+
+describe('computeWaveformPeaks', () => {
+  it('computes max absolute amplitude per bucket for mono channels', () => {
+    const mono = new Float32Array([0.1, -0.5, 0.2, 0.8, -0.3, 0.4]);
+    const peaks = computeWaveformPeaks([mono], 3);
+    expect(peaks).toBeInstanceOf(Float32Array);
+    expect(peaks).toHaveLength(3);
+    expect(peaks[0]).toBeCloseTo(0.5, 5);
+    expect(peaks[1]).toBeCloseTo(0.8, 5);
+    expect(peaks[2]).toBeCloseTo(0.4, 5);
+  });
+
+  it('computes max absolute amplitude across stereo and mismatched-length channels', () => {
+    const left = new Float32Array([0.2, 0.1, 0.3, 0.4]);
+    const right = new Float32Array([-0.9, 0.25]);
+    const peaks = computeWaveformPeaks([left, right], 2);
+    expect(peaks).toHaveLength(2);
+    expect(peaks[0]).toBeCloseTo(0.9, 5);
+    expect(peaks[1]).toBeCloseTo(0.4, 5);
+  });
+
+  it('clamps clipped samples to [0..1] and ignores non-finite samples', () => {
+    const clipped = new Float32Array([1.75, -2.5, Number.NaN, Number.POSITIVE_INFINITY, 0.35, -0.6]);
+    const peaks = computeWaveformPeaks([clipped], 3);
+    expect(peaks).toHaveLength(3);
+    expect(peaks[0]).toBe(1);
+    expect(peaks[1]).toBe(0);
+    expect(peaks[2]).toBeCloseTo(0.6, 5);
+  });
+
+  it('handles edge cases: zero/negative buckets, empty channels, and short buffers', () => {
+    const sample = new Float32Array([0.25, -0.75]);
+
+    expect(computeWaveformPeaks([sample], 0)).toHaveLength(0);
+    expect(computeWaveformPeaks([sample], -4)).toHaveLength(0);
+    expect(computeWaveformPeaks([sample], Number.NaN)).toHaveLength(0);
+
+    const emptyChannels = computeWaveformPeaks([], 4);
+    expect(Array.from(emptyChannels)).toEqual([0, 0, 0, 0]);
+
+    const zeroLenChannel = computeWaveformPeaks([new Float32Array(0)], 3);
+    expect(Array.from(zeroLenChannel)).toEqual([0, 0, 0]);
+
+    // Short buffer (2 samples stretched across 6 buckets): no zero gaps
+    const shortPeaks = computeWaveformPeaks([sample], 6);
+    expect(shortPeaks).toHaveLength(6);
+    expect(shortPeaks[0]).toBeCloseTo(0.25, 5);
+    expect(shortPeaks[1]).toBeCloseTo(0.25, 5);
+    expect(shortPeaks[2]).toBeCloseTo(0.25, 5);
+    expect(shortPeaks[3]).toBeCloseTo(0.75, 5);
+    expect(shortPeaks[4]).toBeCloseTo(0.75, 5);
+    expect(shortPeaks[5]).toBeCloseTo(0.75, 5);
+  });
+});
+
+interface MockAudioBufferLike {
+  readonly numberOfChannels: number;
+  readonly length: number;
+  readonly duration: number;
+  readonly sampleRate: number;
+  getChannelData(channel: number): Float32Array;
+}
+
+function createMockAudioBuffer(
+  channels: Float32Array[],
+  sampleRate = 48000,
+  durationSec?: number,
+): AudioBuffer {
+  const length = channels[0]?.length ?? 0;
+  const mock: MockAudioBufferLike = {
+    numberOfChannels: channels.length,
+    length,
+    sampleRate,
+    duration: durationSec ?? length / sampleRate,
+    getChannelData: (ch: number) => channels[ch]!,
+  };
+  return mock as unknown as AudioBuffer;
+}
+
+function makeAudioLayer(overrides: Partial<AmLayer> = {}): AmLayer {
+  return {
+    tag: 'audio',
+    id: 'aud-1',
+    startTime: 0,
+    endTime: 1000,
+    src: 'media:song.mp3',
+    transform: {
+      location: { value: { x: 0, y: 0, z: 0 }, keyframes: [], keyed: false },
+      pivot: { value: { x: 0, y: 0 }, keyframes: [], keyed: false },
+      rotation: { value: 0, keyframes: [], keyed: false },
+      scale: { value: { x: 1, y: 1 }, keyframes: [], keyed: false },
+      skew: { value: { x: 0, y: 0 }, keyframes: [], keyed: false },
+      opacity: { value: 1, keyframes: [], keyed: false },
+      size: { value: 1, keyframes: [], keyed: false },
+      orientation: { value: 0, keyframes: [], keyed: false },
+    },
+    effects: [],
+    effectIds: [],
+    edgeDecorations: [],
+    shapeProperties: {},
+    ...overrides,
+  };
+}
+
+describe('AmAudioEngine waveforms, eager decoding & offline mix', () => {
+  const originalOfflineCtor = (globalThis as Record<string, unknown>).OfflineAudioContext;
+
+  afterEach(() => {
+    if (originalOfflineCtor === undefined) {
+      delete (globalThis as Record<string, unknown>).OfflineAudioContext;
+    } else {
+      (globalThis as Record<string, unknown>).OfflineAudioContext = originalOfflineCtor;
+    }
+  });
+
+  it('eagerly decodes via OfflineAudioContext, caches waveforms by uri+buckets, and invalidates on reload', async () => {
+    const buf1 = createMockAudioBuffer(
+      [new Float32Array([0.2, -0.6, 0.4, 0.9])],
+      44100,
+      2.0,
+    );
+    const buf2 = createMockAudioBuffer(
+      [new Float32Array([0.1, 0.1, 0.5, -0.5])],
+      48000,
+      1.5,
+    );
+    let decodeCall = 0;
+
+    class FakeOfflineAudioContext {
+      constructor(
+        public numberOfChannels: number,
+        public length: number,
+        public sampleRate: number,
+      ) {}
+      async decodeAudioData(_data: ArrayBuffer): Promise<AudioBuffer> {
+        decodeCall++;
+        return decodeCall === 1 ? buf1 : buf2;
+      }
+    }
+
+    (globalThis as Record<string, unknown>).OfflineAudioContext = FakeOfflineAudioContext;
+
+    const engine = new AmAudioEngine();
+    const onDecoded = vi.fn();
+    engine.setOnAudioDecoded(onDecoded);
+
+    expect(engine.hasDecodedAudio('media:song.mp3')).toBe(false);
+    expect(engine.getAudioBuffer('media:song.mp3')).toBeNull();
+    expect(engine.getWaveform('media:song.mp3', 2)).toBeNull();
+
+    await engine.loadAudioFile('media:song.mp3', new ArrayBuffer(16));
+
+    expect(onDecoded).toHaveBeenCalledTimes(1);
+    expect(onDecoded).toHaveBeenCalledWith('media:song.mp3');
+    expect(engine.hasDecodedAudio('media:song.mp3')).toBe(true);
+    expect(engine.getAudioBuffer('media:song.mp3')).toBe(buf1);
+
+    const wf2a = engine.getWaveform('media:song.mp3', 2);
+    const wf2b = engine.getWaveform('media:song.mp3', 2);
+    const wf4 = engine.getWaveform('media:song.mp3', 4);
+
+    expect(wf2a).not.toBeNull();
+    expect(wf2b).toBe(wf2a); // Cached instance hit
+    expect(wf4).not.toBe(wf2a); // Separate cache entry for different bucketCount
+    expect(wf2a!.durationSec).toBe(2.0);
+    expect(wf2a!.sampleRate).toBe(44100);
+    expect(wf2a!.peaks[0]).toBeCloseTo(0.6, 5);
+    expect(wf2a!.peaks[1]).toBeCloseTo(0.9, 5);
+    expect(wf4!.peaks).toHaveLength(4);
+
+    // Reloading the same URI invalidates cached waveform and updates decoded buffer
+    await engine.loadAudioFile('media:song.mp3', new ArrayBuffer(32));
+    expect(onDecoded).toHaveBeenCalledTimes(2);
+    const wf2After = engine.getWaveform('media:song.mp3', 2);
+    expect(wf2After).not.toBe(wf2a);
+    expect(wf2After!.durationSec).toBe(1.5);
+    expect(wf2After!.sampleRate).toBe(48000);
+    expect(wf2After!.peaks[0]).toBeCloseTo(0.1, 5);
+    expect(wf2After!.peaks[1]).toBeCloseTo(0.5, 5);
+
+    engine.dispose();
+  });
+
+  it('renders offline stereo mix respecting timing, speed, loop, and animated gain ramps', async () => {
+    const decodedBuf = createMockAudioBuffer(
+      [new Float32Array([0.5, 0.5]), new Float32Array([0.5, 0.5])],
+      48000,
+      10.0,
+    );
+    const renderedMix = createMockAudioBuffer(
+      [new Float32Array(48000), new Float32Array(48000)],
+      48000,
+      1.0,
+    );
+
+    interface ScheduledSource {
+      buffer: AudioBuffer | null;
+      playbackRate: { value: number };
+      loop: boolean;
+      loopStart: number;
+      loopEnd: number;
+      starts: Array<[number, number]>;
+      stops: number[];
+      gainEvents: Array<{ kind: 'set' | 'ramp'; value: number; time: number }>;
+    }
+    const scheduledSources: ScheduledSource[] = [];
+    let lastOfflineCtorArgs: [number, number, number] | null = null;
+
+    class FakeOfflineAudioContext {
+      public destination = {};
+      constructor(
+        public numberOfChannels: number,
+        public length: number,
+        public sampleRate: number,
+      ) {
+        lastOfflineCtorArgs = [numberOfChannels, length, sampleRate];
+      }
+      async decodeAudioData(_data: ArrayBuffer): Promise<AudioBuffer> {
+        return decodedBuf;
+      }
+      createBufferSource() {
+        const rec: ScheduledSource = {
+          buffer: null,
+          playbackRate: { value: 1 },
+          loop: false,
+          loopStart: 0,
+          loopEnd: 0,
+          starts: [],
+          stops: [],
+          gainEvents: [],
+        };
+        scheduledSources.push(rec);
+        return {
+          get buffer() {
+            return rec.buffer;
+          },
+          set buffer(b: AudioBuffer | null) {
+            rec.buffer = b;
+          },
+          playbackRate: rec.playbackRate,
+          get loop() {
+            return rec.loop;
+          },
+          set loop(v: boolean) {
+            rec.loop = v;
+          },
+          get loopStart() {
+            return rec.loopStart;
+          },
+          set loopStart(v: number) {
+            rec.loopStart = v;
+          },
+          get loopEnd() {
+            return rec.loopEnd;
+          },
+          set loopEnd(v: number) {
+            rec.loopEnd = v;
+          },
+          connect(node: { __rec?: ScheduledSource }) {
+            node.__rec = rec;
+          },
+          start(when = 0, offset = 0) {
+            rec.starts.push([when, offset]);
+          },
+          stop(when = 0) {
+            rec.stops.push(when);
+          },
+        };
+      }
+      createGain() {
+        const node: {
+          __rec?: ScheduledSource;
+          gain: {
+            value: number;
+            setValueAtTime: (value: number, time: number) => void;
+            linearRampToValueAtTime: (value: number, time: number) => void;
+          };
+          connect: (_dest: unknown) => void;
+        } = {
+          gain: {
+            value: 1,
+            setValueAtTime: (value: number, time: number) => {
+              const target = node.__rec ?? scheduledSources[scheduledSources.length - 1];
+              target?.gainEvents.push({ kind: 'set', value, time });
+            },
+            linearRampToValueAtTime: (value: number, time: number) => {
+              const target = node.__rec ?? scheduledSources[scheduledSources.length - 1];
+              target?.gainEvents.push({ kind: 'ramp', value, time });
+            },
+          },
+          connect() {},
+        };
+        return node;
+      }
+      async startRendering(): Promise<AudioBuffer> {
+        return renderedMix;
+      }
+    }
+
+    (globalThis as Record<string, unknown>).OfflineAudioContext = FakeOfflineAudioContext;
+
+    const engine = new AmAudioEngine();
+    await engine.loadAudioFile('media:song.mp3', new ArrayBuffer(8));
+
+    // Returns null for zero/negative duration or hidden layers
+    expect(await engine.renderOfflineMix([makeAudioLayer()], 0)).toBeNull();
+    expect(
+      await engine.renderOfflineMix([makeAudioLayer({ hidden: true })], 1000),
+    ).toBeNull();
+
+    const animatedLayer = makeAudioLayer({
+      id: 'aud-anim',
+      startTime: 200,
+      endTime: 600,
+      inTime: 1000,
+      outTime: 5000,
+      speed: 2,
+      loop: true,
+      gain: {
+        value: 1,
+        keyed: true,
+        keyframes: [
+          { t: 0, value: 0 },
+          { t: 1, value: 1 },
+        ],
+      },
+    });
+
+    const out = await engine.renderOfflineMix(
+      [animatedLayer],
+      1000,
+      48000,
+      (layer, timeMs) => {
+        const t = (timeMs - layer.startTime) / (layer.endTime - layer.startTime);
+        return Math.max(0, Math.min(1, t));
+      },
+    );
+
+    expect(out).toBe(renderedMix);
+    expect(lastOfflineCtorArgs).toEqual([2, 48000, 48000]);
+    expect(scheduledSources).toHaveLength(1);
+
+    const src = scheduledSources[0]!;
+    expect(src.buffer).toBe(decodedBuf);
+    expect(src.playbackRate.value).toBe(2);
+    expect(src.loop).toBe(true);
+    expect(src.loopStart).toBeCloseTo(1.0, 5);
+    expect(src.loopEnd).toBeCloseTo(5.0, 5);
+    expect(src.starts).toEqual([[0.2, 1.0]]);
+    expect(src.stops).toEqual([0.6]);
+
+    // Animated gain sampled every 50ms from 200ms to 600ms (1 setValueAtTime + 8 linearRampToValueAtTime)
+    expect(src.gainEvents[0]).toEqual({ kind: 'set', value: 0, time: 0.2 });
+    const lastEvt = src.gainEvents[src.gainEvents.length - 1]!;
+    expect(lastEvt.kind).toBe('ramp');
+    expect(lastEvt.time).toBeCloseTo(0.6, 5);
+    expect(lastEvt.value).toBeCloseTo(1, 5);
+    expect(src.gainEvents.length).toBeGreaterThanOrEqual(8);
+
+    engine.dispose();
   });
 });

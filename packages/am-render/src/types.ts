@@ -4,6 +4,9 @@ import type {
   AmProject,
   SolidColor,
 } from '@web-motion/am-core';
+import type { AudioWaveformData } from './audio/audioEngine.js';
+
+export type { AudioWaveformData };
 
 export type RgbaColor = SolidColor;
 
@@ -145,6 +148,8 @@ export interface AmSceneRendererOptions {
   maxTextureSize?: number;
   /** Invoked after an async resource (web font, video frame seek/decode, context restore) re-renders the canvas. */
   onAsyncFrameReady?: (stats: RenderStats) => void;
+  /** Invoked after an audio asset finishes background Web Audio decoding. */
+  onAudioDecoded?: (uri: string) => void;
 }
 
 export interface AmSceneRenderer {
@@ -164,6 +169,12 @@ export interface AmSceneRenderer {
   ): MediaAssetEntry;
   generateSyntheticMedia(uri: string, label?: string): MediaAssetEntry;
   getMediaAssets(): MediaAssetEntry[];
+  registerImportedFont(name: string, data: ArrayBuffer | Uint8Array): Promise<boolean>;
+  getAudioWaveform(uri: string, bucketCount?: number): AudioWaveformData | null;
+  renderOfflineAudioMix(
+    totalTimeMs?: number,
+    sampleRate?: number,
+  ): Promise<AudioBuffer | null>;
   syncAudio(timeMs: number, playing: boolean, playbackRate?: number): void;
   setAudioMuted(muted: boolean): void;
   setCheckerboard(enabled: boolean): void;

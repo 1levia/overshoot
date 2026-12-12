@@ -276,6 +276,7 @@ export function ViewportStage({
   const [showGizmo, setShowGizmo] = useState(true);
   const [showWarnings, setShowWarnings] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
+  const [hoveredCrumbIdx, setHoveredCrumbIdx] = useState<number | null>(null);
   const [dragHud, setDragHud] = useState<GizmoDragHud | null>(null);
   const [areaSize, setAreaSize] = useState<{ width: number; height: number }>({
     width: 640,
@@ -798,6 +799,8 @@ export function ViewportStage({
   const pivotArm = 10 * scenePerCssPx;
 
   const showSvgOverlay = Boolean(showGizmo && project && !isRecording && (canRenderGizmo || onSelectLayer));
+  const sceneBreadcrumbs = editor?.sceneBreadcrumbs;
+  const showSceneBreadcrumbs = Boolean(sceneBreadcrumbs && sceneBreadcrumbs.length > 1);
 
   return (
     <section
@@ -909,8 +912,162 @@ export function ViewportStage({
         </div>
       </div>
 
+      {showSceneBreadcrumbs && sceneBreadcrumbs && (
+        <div
+          role="region"
+          aria-label="EmbedScene group navigation"
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 10,
+            minHeight: 32,
+            padding: '4px 12px',
+            flexShrink: 0,
+            background:
+              'linear-gradient(90deg, rgba(20, 216, 163, 0.08) 0%, var(--bg-elevated) 45%, rgba(56, 189, 248, 0.08) 100%)',
+            borderBottom: '1px solid var(--border-subtle, var(--border-hairline))',
+          }}
+        >
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: 8,
+              minWidth: 0,
+              flex: 1,
+              overflow: 'hidden',
+            }}
+          >
+            <button
+              type="button"
+              className="wm-tl-tool-btn"
+              style={{ height: 22, padding: '0 8px', flexShrink: 0 }}
+              onClick={() => editor?.exitEmbedSceneToDepth?.(sceneBreadcrumbs.length - 2)}
+              title={`Back to ${sceneBreadcrumbs[sceneBreadcrumbs.length - 2]?.label ?? 'parent scene'}`}
+            >
+              ← Back
+            </button>
+
+            <nav
+              aria-label="Scene breadcrumb trail"
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 4,
+                minWidth: 0,
+                overflowX: 'auto',
+                whiteSpace: 'nowrap',
+                scrollbarWidth: 'none',
+              }}
+            >
+              {sceneBreadcrumbs.map((crumb, idx) => {
+                const isCurrent = idx === sceneBreadcrumbs.length - 1;
+                const isHovered = hoveredCrumbIdx === idx;
+                return (
+                  <span
+                    key={`${crumb.layerId ?? 'root'}-${idx}`}
+                    style={{ display: 'inline-flex', alignItems: 'center', gap: 4, flexShrink: 0 }}
+                  >
+                    {idx > 0 && (
+                      <span
+                        aria-hidden="true"
+                        style={{ color: 'var(--text-muted)', fontSize: 12, lineHeight: 1 }}
+                      >
+                        ›
+                      </span>
+                    )}
+                    {isCurrent ? (
+                      <span
+                        aria-current="location"
+                        title={crumb.label}
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          padding: '2px 7px',
+                          borderRadius: 4,
+                          background: 'var(--accent-dim)',
+                          border: '1px solid rgba(20, 216, 163, 0.34)',
+                          color: 'var(--accent)',
+                          fontSize: 11.5,
+                          fontWeight: 650,
+                          maxWidth: 220,
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        {crumb.label}
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => editor?.exitEmbedSceneToDepth?.(idx)}
+                        onMouseEnter={() => setHoveredCrumbIdx(idx)}
+                        onMouseLeave={() =>
+                          setHoveredCrumbIdx((prev) => (prev === idx ? null : prev))
+                        }
+                        title={`Return to ${crumb.label}`}
+                        style={{
+                          padding: '2px 6px',
+                          borderRadius: 4,
+                          border: '1px solid transparent',
+                          background: isHovered ? 'var(--bg-hover)' : 'transparent',
+                          color: isHovered ? 'var(--text-primary)' : 'var(--text-secondary)',
+                          fontSize: 11.5,
+                          fontWeight: 550,
+                          maxWidth: 180,
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                          transition: 'background 110ms ease, color 110ms ease',
+                        }}
+                      >
+                        {crumb.label}
+                      </button>
+                    )}
+                  </span>
+                );
+              })}
+            </nav>
+          </div>
+
+          <span
+            className="wm-mono"
+            style={{
+              flexShrink: 0,
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 5,
+              padding: '2px 8px',
+              borderRadius: 999,
+              background: 'var(--cyan-dim)',
+              border: '1px solid rgba(56, 189, 248, 0.42)',
+              color: 'var(--cyan)',
+              fontSize: 10,
+              fontWeight: 700,
+              letterSpacing: '0.06em',
+              textTransform: 'uppercase',
+              whiteSpace: 'nowrap',
+            }}
+          >
+            <span
+              aria-hidden="true"
+              style={{
+                width: 6,
+                height: 6,
+                borderRadius: '50%',
+                background: 'var(--accent)',
+                boxShadow: '0 0 6px var(--accent)',
+              }}
+            />
+            EDITING GROUP
+          </span>
+        </div>
+      )}
+
       {showHud && project && (
-        <div className="wm-hud">
+        <div className="wm-hud" style={showSceneBreadcrumbs ? { top: 82 } : undefined}>
           <div className="wm-hud-strip wm-mono">
             <span className="wm-hud-metric is-accent">
               F <strong>{frameNumber}</strong>
@@ -1325,7 +1482,7 @@ export function ViewportStage({
       )}
 
       {isDragging && (
-        <div className="wm-drop-overlay">
+        <div className="wm-drop-overlay" style={showSceneBreadcrumbs ? { top: 76 } : undefined}>
           <strong>Drop Project XML or Media Files</strong>
           <span>.xml loads a new scene · images, video &amp; audio auto-match project media</span>
         </div>
