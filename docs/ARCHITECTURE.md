@@ -29,7 +29,7 @@ packages/am-core
      │
      ▼
 packages/am-render
-  ├── EffectRegistry      -> Memuat katalog efek/shape lokal (tidak di-commit ke git)
+  ├── EffectRegistry      -> Memuat katalog bawaan editor atau katalog pilihan pengguna
   ├── JsEffectSandbox     -> Menjalankan efek auto-transform & generator path shape
   ├── ShaderPipeline      -> Menyusun preamble GLSL AM -> WebGL2 + ping-pong FBO
   └── WebGL2Renderer      -> Render frame pada timestamp t (compositing, blend, lift, embedScene)
@@ -43,4 +43,4 @@ apps/web
 
 ## Batasan Hak Cipta & Pemisahan Aset
 - Seluruh file APK, hasil ekstraksi (`assets/effects/*.xml`, shader, shape), dekompilasi, evidence mentah, dan katalog hasil generate diabaikan oleh `.gitignore`.
-- Kode sumber Web Motion hanya berisi implementasi engine bersih dan skrip pemroses lokal; katalog definisi efek dihasilkan secara lokal dari APK milik pengguna.
+- Editor memuat katalog runtime dari `apps/web/src/effects-catalog.json` saat dimulai. File ini berisi definisi efek, bentuk, dan shader yang dipakai renderer.

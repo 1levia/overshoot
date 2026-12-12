@@ -66,6 +66,7 @@ import type {
   ProjectEditorActions,
   SceneSettingsPatch,
 } from './editorTypes.js';
+import catalogText from './effects-catalog.json?raw';
 import { ViewportStage } from './components/ViewportStage.js';
 import { TimelineBar } from './components/TimelineBar.js';
 import { editTimelineKeyframe } from './timelineKeyframes.js';
@@ -276,6 +277,8 @@ function isValidCatalog(data: unknown): data is EffectCatalog {
   return Array.isArray(candidate['effects']) && Array.isArray(candidate['shapes']);
 }
 
+const builtInCatalog: EffectCatalog = JSON.parse(catalogText);
+
 function captureCanvasThumbnail(canvas: HTMLCanvasElement | null): string | undefined {
   if (!canvas || canvas.width <= 0 || canvas.height <= 0) return undefined;
   try {
@@ -297,7 +300,7 @@ export function App() {
   const [project, setProject] = useState<AmProject | null>(null);
   const [rawXml, setRawXml] = useState<string | null>(null);
   const [fileName, setFileName] = useState<string>('');
-  const [catalog, setCatalog] = useState<EffectCatalog | null>(null);
+  const [catalog, setCatalog] = useState<EffectCatalog>(builtInCatalog);
   const [localStatus, setLocalStatus] = useState<LocalAssetsStatus>({
     hasCatalog: false,
     hasSample: false,
@@ -461,6 +464,7 @@ export function App() {
           setWaveformRevision((rev) => rev + 1);
         },
       });
+      renderer.setCatalog(builtInCatalog);
       rendererRef.current = renderer;
       renderer.resize(540, 960);
       renderer.clear('#ff000000');
@@ -513,10 +517,11 @@ export function App() {
     };
   }, []);
 
-  // Auto-discover local dev assets (/ __local/status & effects-catalog.json)
+  // The optional sample is served by the development server.
   useEffect(() => {
     let cancelled = false;
 
+    if (!import.meta.env.DEV) return;
     const probeLocalAssets = async () => {
       try {
         const res = await fetch('/__local/status', { cache: 'no-store' });
@@ -532,18 +537,6 @@ export function App() {
           sampleName: status.sampleName,
         });
 
-        if (status.hasCatalog) {
-          const catRes = await fetch('/__local/effects-catalog.json', { cache: 'no-store' });
-          if (!catRes.ok) return;
-          const catJson: unknown = await catRes.json();
-          if (cancelled || !isValidCatalog(catJson)) return;
-
-          setCatalog(catJson);
-          rendererRef.current?.setCatalog(catJson);
-          if (projectRef.current) {
-            renderAtTime(currentTimeRef.current, isPlayingRef.current);
-          }
-        }
       } catch {
         // Strictly optional local dev endpoint — ignore silently in production builds
       }
@@ -553,7 +546,7 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [renderAtTime]);
+  }, []);
 
   const ensureActiveLibraryId = useCallback((): string => {
     if (activeLibraryIdRef.current) return activeLibraryIdRef.current;
