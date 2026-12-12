@@ -1004,8 +1004,6 @@ export function ViewportStage({
             <div className={`wm-canvas-shell ${checkerboard ? 'is-checkerboard' : ''}`}>
               <canvas
                 ref={canvasRef}
-                width={sceneWidth}
-                height={sceneHeight}
                 aria-label={project ? `Web Motion canvas for ${projectName}` : 'Web Motion WebGL2 canvas'}
               />
             </div>

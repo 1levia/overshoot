@@ -143,6 +143,8 @@ export interface AmSceneRendererOptions {
   catalog?: EffectCatalog;
   checkerboard?: boolean;
   maxTextureSize?: number;
+  /** Invoked after an async resource (web font, video frame seek/decode, context restore) re-renders the canvas. */
+  onAsyncFrameReady?: (stats: RenderStats) => void;
 }
 
 export interface AmSceneRenderer {

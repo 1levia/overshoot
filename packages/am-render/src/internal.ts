@@ -10,6 +10,7 @@ import type {
   Matrix3x3,
   Rect,
   SolidColor,
+  Vec2,
 } from '@web-motion/am-core';
 import type {
   EffectCatalog,
@@ -76,12 +77,17 @@ export interface EffectRunInput {
   transform: AmEvaluatedTransform;
   transMatrix: Matrix3x3;
   timeMs: number;
+  velocity?: Vec2;
+  angularVelocity?: number;
+  scaleVelocity?: number;
   activeShaderGroups?: number[];
   shaderParamsOverride?: Record<string, AmPropertyValue>;
+  warnings?: string[];
 }
 
 export interface IEffectRunner {
   runEffect(input: EffectRunInput): IFboTarget | null;
+  clearCache(): void;
   dispose(): void;
 }
 
@@ -93,6 +99,9 @@ export interface ScriptRunContext {
   prevTimeMs: number;
   fractionalTime: number;
   prevFractionalTime: number;
+  velocity?: Vec2;
+  angularVelocity?: number;
+  scaleVelocity?: number;
   params: Record<string, AmPropertyValue>;
   prevParams: Record<string, AmPropertyValue>;
 }
@@ -113,4 +122,5 @@ export interface IJsEffectSandbox {
     entry: ShapeCatalogEntry,
     params: Record<string, AmPropertyValue>,
   ): LiveShapeOutput | null;
+  clearCache(): void;
 }

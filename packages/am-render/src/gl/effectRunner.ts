@@ -548,6 +548,16 @@ export class EffectRunner implements IEffectRunner {
     return this.runEffectInternal(input, 0);
   }
 
+  clearCache(): void {
+    const gl = this.gl;
+    for (const compiled of this.programCache.values()) {
+      if (compiled.program) {
+        gl.deleteProgram(compiled.program);
+      }
+    }
+    this.programCache.clear();
+  }
+
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
@@ -701,6 +711,12 @@ export class EffectRunner implements IEffectRunner {
     const gl = this.gl;
     const compiled = this.getOrCompileProgram(entry, shaderIndex);
     if (!compiled.program) {
+      if (input.warnings) {
+        const msg = `Shader "${entry.id}" failed to compile: ${compiled.error ?? 'unknown error'}`;
+        if (!input.warnings.includes(msg)) {
+          input.warnings.push(msg);
+        }
+      }
       return null;
     }
 
@@ -727,6 +743,8 @@ export class EffectRunner implements IEffectRunner {
     gl.clear(gl.COLOR_BUFFER_BIT);
 
     const passes = entry.passes && entry.passes.length > 0 ? entry.passes : [{}];
+
+    let maxBoundTexUnits = 0;
 
     try {
       for (let passIdx = 0; passIdx < passes.length; passIdx++) {
@@ -771,7 +789,7 @@ export class EffectRunner implements IEffectRunner {
 
         gl.useProgram(compiled.program);
         this.bindBuiltinUniforms(compiled, input, sourceFbo, passIdx, acIter);
-        this.bindEffectParamUniforms(
+        const boundUnits = this.bindEffectParamUniforms(
           compiled,
           mergedParams,
           passSrcFbo,
@@ -779,12 +797,28 @@ export class EffectRunner implements IEffectRunner {
           localBuffers,
           targetName,
         );
+        if (boundUnits > maxBoundTexUnits) {
+          maxBoundTexUnits = boundUnits;
+        }
 
         gl.bindVertexArray(this.quadVao);
         gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
         gl.bindVertexArray(null);
+
+        // Unbind all sampled texture units so FBO attachments (e.g. compFbo on TEXTURE1 in `lift`)
+        // never remain bound when subsequently targeted as a draw framebuffer on D3D11/ANGLE.
+        for (let u = boundUnits - 1; u >= 0; u--) {
+          gl.activeTexture(gl.TEXTURE0 + u);
+          gl.bindTexture(gl.TEXTURE_2D, null);
+        }
+        gl.activeTexture(gl.TEXTURE0);
       }
     } finally {
+      for (let u = maxBoundTexUnits - 1; u >= 0; u--) {
+        gl.activeTexture(gl.TEXTURE0 + u);
+        gl.bindTexture(gl.TEXTURE_2D, null);
+      }
+      gl.activeTexture(gl.TEXTURE0);
       for (const buf of localBuffers.values()) {
         this.fboPool.release(buf);
       }
@@ -862,9 +896,11 @@ export class EffectRunner implements IEffectRunner {
     };
 
     const t = input.transform;
-    const velocity = toVec2(input.shaderParamsOverride?.__acVelocity);
-    const angularVelocity = toNumber(input.shaderParamsOverride?.__acAngularVelocity, 0);
-    const scaleVelocity = toNumber(input.shaderParamsOverride?.__acScaleVelocity, 0);
+    const velocity = input.velocity ?? toVec2(input.shaderParamsOverride?.__acVelocity);
+    const angularVelocity =
+      input.angularVelocity ?? toNumber(input.shaderParamsOverride?.__acAngularVelocity, 0);
+    const scaleVelocity =
+      input.scaleVelocity ?? toNumber(input.shaderParamsOverride?.__acScaleVelocity, 0);
 
     setMat4('acTransform', IDENTITY_MAT4);
     setMat4('acVtoRSpace', IDENTITY_MAT4);
@@ -900,7 +936,7 @@ export class EffectRunner implements IEffectRunner {
     backingStore: IFboTarget | null,
     localBuffers: Map<string, IFboTarget>,
     writingBufferName: string | undefined,
-  ): void {
+  ): number {
     const gl = this.gl;
     const locs = compiled.uniformLocations;
     let texUnit = 0;
@@ -994,5 +1030,6 @@ export class EffectRunner implements IEffectRunner {
         }
       }
     }
+    return texUnit;
   }
 }

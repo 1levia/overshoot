@@ -101,8 +101,11 @@ interface ShaderPassItem {
 
 interface ScriptEvalAggregate {
   transform: AmEvaluatedTransform;
-  shaderGroupsByEffect: Map<string, number[]>;
-  shaderParamsByEffect: Map<string, Record<string, AmPropertyValue>>;
+  velocity: Vec2;
+  angularVelocity: number;
+  scaleVelocity: number;
+  shaderGroupsByIndex: Map<number, number[]>;
+  shaderParamsByIndex: Map<number, Record<string, AmPropertyValue>>;
 }
 
 function asNumber(val: AmPropertyValue | undefined, fallback: number): number {
@@ -302,7 +305,11 @@ export class WebGL2SceneRenderer implements AmSceneRenderer {
   private maxTextureSize: number;
   private visibilityOverrides = new Map<string, boolean>();
   private lastRenderedTimeMs = 0;
+  private contextLost = false;
   private disposed = false;
+  private readonly onAsyncFrameReady?: (stats: RenderStats) => void;
+  private readonly handleContextLost: (event: Event) => void;
+  private readonly handleContextRestored: () => void;
 
   constructor(canvas: HTMLCanvasElement, options?: AmSceneRendererOptions) {
     const gl = canvas.getContext('webgl2', {
@@ -318,6 +325,7 @@ export class WebGL2SceneRenderer implements AmSceneRenderer {
     this.canvas = canvas;
     this.gl = gl;
     this.checkerboard = options?.checkerboard ?? false;
+    this.onAsyncFrameReady = options?.onAsyncFrameReady;
     const glMax = (gl.getParameter(gl.MAX_TEXTURE_SIZE) as number) || 4096;
     this.maxTextureSize = Math.min(options?.maxTextureSize ?? 4096, glMax);
 
@@ -327,19 +335,39 @@ export class WebGL2SceneRenderer implements AmSceneRenderer {
     this.effectRunner = new EffectRunner(gl, this.catalog, this.fboPool);
     this.jsSandbox = new JsEffectSandbox();
     this.shapeRasterizer = new ShapeRasterizer(gl);
+    const triggerAsyncRerender = (): void => {
+      if (this.disposed || !this.project || this.contextLost) return;
+      const stats = this.renderFrame(this.lastRenderedTimeMs);
+      this.onAsyncFrameReady?.(stats);
+    };
     this.textRasterizer = new TextRasterizer(gl, {
-      onFontLoaded: () => {
-        if (!this.disposed && this.project) {
-          this.renderFrame(this.lastRenderedTimeMs);
-        }
-      },
+      onFontLoaded: triggerAsyncRerender,
     });
-    this.mediaManager = new MediaManager();
+    this.mediaManager = new MediaManager({
+      onMediaFrameReady: triggerAsyncRerender,
+    });
     this.audioEngine = new AmAudioEngine();
+
+    this.handleContextLost = (event: Event): void => {
+      event.preventDefault();
+      this.contextLost = true;
+    };
+    this.handleContextRestored = (): void => {
+      this.contextLost = false;
+      this.fboPool.clearUnused();
+      this.effectRunner.clearCache();
+      this.shapeRasterizer.clearCache(this.gl);
+      this.textRasterizer.clearCache(this.gl);
+      triggerAsyncRerender();
+    };
+    canvas.addEventListener('webglcontextlost', this.handleContextLost);
+    canvas.addEventListener('webglcontextrestored', this.handleContextRestored);
   }
 
   setCatalog(catalog: EffectCatalog): void {
     this.catalog.setCatalog(catalog);
+    this.effectRunner.clearCache();
+    this.jsSandbox.clearCache();
     this.shapeRasterizer.clearCache(this.gl);
   }
 
@@ -529,6 +557,22 @@ export class WebGL2SceneRenderer implements AmSceneRenderer {
       };
     }
 
+    if (this.contextLost || this.gl.isContextLost()) {
+      const fphs = this.getProjectFphs(this.project.scene);
+      return {
+        frame: frameNumberFromTime(timeMs, fphs),
+        timeMs,
+        activeLayers: 0,
+        drawCalls: 0,
+        renderMs: 0,
+        effectsExecuted: 0,
+        missingEffects: [],
+        warnings: [
+          'WebGL2 GPU context was lost. Reload the page or close other heavy GPU tabs to restore rendering.',
+        ],
+      };
+    }
+
     const project = this.project;
     const fphs = this.getProjectFphs(project.scene);
     const frame = frameNumberFromTime(timeMs, fphs);
@@ -584,6 +628,8 @@ export class WebGL2SceneRenderer implements AmSceneRenderer {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.canvas.removeEventListener('webglcontextlost', this.handleContextLost);
+    this.canvas.removeEventListener('webglcontextrestored', this.handleContextRestored);
     this.audioEngine.dispose();
     this.mediaManager.dispose(this.gl);
     this.shapeRasterizer.dispose(this.gl);
@@ -640,6 +686,7 @@ export class WebGL2SceneRenderer implements AmSceneRenderer {
     project: AmProject,
     timeMs: number,
     tOverride?: number,
+    computeVelocity = false,
   ): ScriptEvalAggregate {
     const { t, prevT, prevTimeMs, durationSec } = this.resolveLayerTime(
       layer,
@@ -648,10 +695,40 @@ export class WebGL2SceneRenderer implements AmSceneRenderer {
     );
     const evalT = tOverride ?? t;
     let transform = evaluateTransform(layer.transform, evalT, project.scene);
-    const shaderGroupsByEffect = new Map<string, number[]>();
-    const shaderParamsByEffect = new Map<string, Record<string, AmPropertyValue>>();
+    const shaderGroupsByIndex = new Map<number, number[]>();
+    const shaderParamsByIndex = new Map<number, Record<string, AmPropertyValue>>();
 
-    for (const fx of layer.effects) {
+    const needsMotionVelocity =
+      computeVelocity &&
+      layer.effects.some((fx) => !fx.hidden && fx.id.includes('motionblur'));
+    const prevTransform = needsMotionVelocity
+      ? this.evaluateTransformWithScripts(layer, project, prevTimeMs, prevT, false).transform
+      : null;
+
+    let velocity: Vec2 = { x: 0, y: 0 };
+    let angularVelocity = 0;
+    let scaleVelocity = 0;
+    let refSpan = 0;
+    if (prevTransform) {
+      const bounds = computeLayerBoundsFromShapeProps(layer, evalT);
+      refSpan = Math.max(bounds.right - bounds.left, bounds.bottom - bounds.top, 100);
+    }
+
+    const refreshVelocities = (): void => {
+      if (!prevTransform) return;
+      velocity = {
+        x: transform.location.x - prevTransform.location.x,
+        y: -(transform.location.y - prevTransform.location.y),
+      };
+      angularVelocity = transform.rotation - prevTransform.rotation;
+      const curAvgScale = (Math.abs(transform.scale.x) + Math.abs(transform.scale.y)) * 0.5;
+      const prevAvgScale =
+        (Math.abs(prevTransform.scale.x) + Math.abs(prevTransform.scale.y)) * 0.5;
+      scaleVelocity = (curAvgScale - prevAvgScale) * refSpan;
+    };
+
+    for (let fxIdx = 0; fxIdx < layer.effects.length; fxIdx++) {
+      const fx = layer.effects[fxIdx]!;
       if (fx.hidden) continue;
       if (isRepeatEffectId(fx.id) || NATIVE_HANDLED_EFFECT_IDS.has(fx.id)) continue;
 
@@ -660,6 +737,7 @@ export class WebGL2SceneRenderer implements AmSceneRenderer {
       const hasInlineScript = entry.scripts.some((s) => !s.external && s.source.trim().length > 0);
       if (!hasInlineScript) continue;
 
+      refreshVelocities();
       const params = evaluateEffectParams(fx, evalT, durationSec, entry);
       const prevParams = evaluateEffectParams(fx, prevT, durationSec, entry);
       const scriptOut = this.jsSandbox.runEffectScript(entry, {
@@ -670,20 +748,31 @@ export class WebGL2SceneRenderer implements AmSceneRenderer {
         prevTimeMs,
         fractionalTime: evalT,
         prevFractionalTime: prevT,
+        velocity,
+        angularVelocity,
+        scaleVelocity,
         params,
         prevParams,
       });
 
       transform = scriptOut.transform;
-      if (scriptOut.shaderGroups && scriptOut.shaderGroups.length > 0) {
-        shaderGroupsByEffect.set(fx.id, scriptOut.shaderGroups);
+      if (scriptOut.shaderGroups !== undefined) {
+        shaderGroupsByIndex.set(fxIdx, scriptOut.shaderGroups);
       }
       if (Object.keys(scriptOut.shaderParams).length > 0) {
-        shaderParamsByEffect.set(fx.id, scriptOut.shaderParams);
+        shaderParamsByIndex.set(fxIdx, scriptOut.shaderParams);
       }
     }
 
-    return { transform, shaderGroupsByEffect, shaderParamsByEffect };
+    refreshVelocities();
+    return {
+      transform,
+      velocity,
+      angularVelocity,
+      scaleVelocity,
+      shaderGroupsByIndex,
+      shaderParamsByIndex,
+    };
   }
 
   private renderSceneToFbo(
@@ -763,8 +852,8 @@ export class WebGL2SceneRenderer implements AmSceneRenderer {
     const { layer, clippingChildren } = group;
     const { t, durationSec } = this.resolveLayerTime(layer, project.scene, timeMs);
 
-    // Evaluate pre-repeat scripts + transform
-    const scriptAgg = this.evaluateTransformWithScripts(layer, project, timeMs, t);
+    // Evaluate pre-repeat scripts + transform (including per-frame velocity for motion blur)
+    const scriptAgg = this.evaluateTransformWithScripts(layer, project, timeMs, t, true);
 
     // Apply parenting (evaluating parent scripts recursively)
     const parentedTransform = applyLayerParenting(
@@ -799,7 +888,8 @@ export class WebGL2SceneRenderer implements AmSceneRenderer {
 
     // Build shader pass pipeline: layer effects + edge decorations + camera synthetic effects
     const shaderPipeline: ShaderPassItem[] = [];
-    for (const fx of layer.effects) {
+    for (let fxIdx = 0; fxIdx < layer.effects.length; fxIdx++) {
+      const fx = layer.effects[fxIdx]!;
       if (fx.hidden) continue;
       if (isRepeatEffectId(fx.id) || NATIVE_HANDLED_EFFECT_IDS.has(fx.id)) continue;
 
@@ -814,8 +904,8 @@ export class WebGL2SceneRenderer implements AmSceneRenderer {
       shaderPipeline.push({
         id: fx.id,
         params,
-        shaderGroups: scriptAgg.shaderGroupsByEffect.get(fx.id),
-        shaderParamsOverride: scriptAgg.shaderParamsByEffect.get(fx.id),
+        shaderGroups: scriptAgg.shaderGroupsByIndex.get(fxIdx),
+        shaderParamsOverride: scriptAgg.shaderParamsByIndex.get(fxIdx),
       });
     }
 
@@ -938,8 +1028,12 @@ export class WebGL2SceneRenderer implements AmSceneRenderer {
         transform: baked.transform,
         transMatrix,
         timeMs,
+        velocity: scriptAgg.velocity,
+        angularVelocity: scriptAgg.angularVelocity,
+        scaleVelocity: scriptAgg.scaleVelocity,
         activeShaderGroups: fxItem.shaderGroups,
         shaderParamsOverride: fxItem.shaderParamsOverride,
+        warnings: stats.warnings,
       });
       if (nextFbo) {
         stats.effectsExecuted += 1;
@@ -1012,6 +1106,7 @@ export class WebGL2SceneRenderer implements AmSceneRenderer {
         transform: baked.transform,
         transMatrix,
         timeMs,
+        warnings: stats.warnings,
       });
       if (blendedFbo) {
         stats.effectsExecuted += 1;

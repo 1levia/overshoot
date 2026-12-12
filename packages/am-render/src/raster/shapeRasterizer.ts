@@ -1503,6 +1503,7 @@ export class ShapeRasterizer {
     if (!tex) {
       throw new Error('Failed to allocate WebGLTexture in ShapeRasterizer.');
     }
+    gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 1);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);

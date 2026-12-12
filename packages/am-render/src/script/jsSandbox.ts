@@ -623,9 +623,9 @@ export class JsEffectSandbox implements IJsEffectSandbox {
       absTime: ctx.timeMs / 1000,
       frame,
       fps,
-      velocity: { x: 0, y: 0 },
-      angularVelocity: 0,
-      scaleVelocity: 0,
+      velocity: ctx.velocity ? { x: ctx.velocity.x, y: ctx.velocity.y } : { x: 0, y: 0 },
+      angularVelocity: ctx.angularVelocity ?? 0,
+      scaleVelocity: ctx.scaleVelocity ?? 0,
       editMode: 'none',
       selected: false,
       renderMode: 'play',
@@ -757,6 +757,11 @@ export class JsEffectSandbox implements IJsEffectSandbox {
       console.warn(`[am-render] Live shape "${entry.id}" threw during getPath():`, err);
       return null;
     }
+  }
+
+  clearCache(): void {
+    this.effectFnCache.clear();
+    this.shapeFnCache.clear();
   }
 
   private getCompiledEffectFn(entry: EffectCatalogEntry): AnimateFn | null {

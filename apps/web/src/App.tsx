@@ -9,6 +9,7 @@ import {
   deleteLayer,
   deleteTransformKeyframe,
   duplicateLayer,
+  frameNumberFromTime,
   layerFractionalTime,
   parseAmColor,
   parseProject,
@@ -17,6 +18,7 @@ import {
   reorderLayer,
   serializeProject,
   splitLayerAtTime,
+  timeFromFrameNumber,
   toggleBookmark,
   toggleEffectHidden,
   toggleEffectPropertyKeyframeAtTime,
@@ -302,6 +304,8 @@ export function App() {
   const loopRef = useRef<boolean>(true);
   const playbackRateRef = useRef<number>(1);
   const isRecordingRef = useRef<boolean>(false);
+  const checkerboardRef = useRef<boolean>(false);
+  const hiddenOverridesRef = useRef<Record<string, boolean>>({});
   const mediaFallbackMapRef = useRef<Map<string, MediaAssetEntry>>(new Map());
   const toastTimerRef = useRef<number | null>(null);
 
@@ -311,6 +315,8 @@ export function App() {
   loopRef.current = loop;
   playbackRateRef.current = playbackRate;
   isRecordingRef.current = isRecording;
+  checkerboardRef.current = checkerboard;
+  hiddenOverridesRef.current = hiddenOverrides;
 
   const showToast = useCallback((message: string) => {
     setToastMessage(message);
@@ -378,11 +384,26 @@ export function App() {
     if (!canvas) return;
 
     try {
-      const renderer = createRenderer(canvas);
+      const renderer = createRenderer(canvas, {
+        onAsyncFrameReady: (frameStats) => {
+          setStats(frameStats);
+        },
+      });
       rendererRef.current = renderer;
       renderer.resize(540, 960);
       renderer.clear('#ff000000');
+
+      const handleVisibilityChange = () => {
+        if (document.hidden || !projectRef.current || isPlayingRef.current || isRecordingRef.current) {
+          return;
+        }
+        const refreshed = renderer.renderFrame(currentTimeRef.current);
+        setStats(refreshed);
+      };
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+
       return () => {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
         renderer.dispose();
         rendererRef.current = null;
       };
@@ -620,9 +641,10 @@ export function App() {
       if (!proj || isRecordingRef.current) return;
       setIsPlaying(false);
       const fps = proj.scene.fps > 0 ? proj.scene.fps : 60;
-      const frameDuration = 1000 / fps;
-      const currentFrame = Math.round(currentTimeRef.current / frameDuration);
-      const nextTime = Math.round((currentFrame + deltaFrames) * frameDuration);
+      const fphs = proj.scene.fphs > 0 ? proj.scene.fphs : Math.round(fps * 100);
+      const currentFrame = frameNumberFromTime(currentTimeRef.current, fphs);
+      const targetFrame = Math.max(0, currentFrame + deltaFrames);
+      const nextTime = timeFromFrameNumber(targetFrame, fphs);
       handleSeek(nextTime);
     },
     [handleSeek],
@@ -649,30 +671,27 @@ export function App() {
   }, []);
 
   const handleToggleCheckerboard = useCallback(() => {
-    setCheckerboard((prev) => {
-      const next = !prev;
-      rendererRef.current?.setCheckerboard(next);
-      if (projectRef.current) {
-        renderAtTime(currentTimeRef.current, isPlayingRef.current);
-      }
-      return next;
-    });
+    const next = !checkerboardRef.current;
+    checkerboardRef.current = next;
+    setCheckerboard(next);
+    rendererRef.current?.setCheckerboard(next);
+    if (projectRef.current) {
+      renderAtTime(currentTimeRef.current, isPlayingRef.current);
+    }
   }, [renderAtTime]);
 
   const handleToggleLayerVisibility = useCallback(
     (layer: AmLayer) => {
-      setHiddenOverrides((prev) => {
-        const currentHidden = prev[layer.id] !== undefined ? prev[layer.id] : Boolean(layer.hidden);
-        const nextHidden = !currentHidden;
-        rendererRef.current?.setLayerVisibilityOverride(layer.id, nextHidden);
-        if (projectRef.current) {
-          renderAtTime(currentTimeRef.current, isPlayingRef.current);
-        }
-        return {
-          ...prev,
-          [layer.id]: nextHidden,
-        };
-      });
+      const prevMap = hiddenOverridesRef.current;
+      const currentHidden = prevMap[layer.id] !== undefined ? prevMap[layer.id] : Boolean(layer.hidden);
+      const nextHidden = !currentHidden;
+      const nextMap = { ...prevMap, [layer.id]: nextHidden };
+      hiddenOverridesRef.current = nextMap;
+      setHiddenOverrides(nextMap);
+      rendererRef.current?.setLayerVisibilityOverride(layer.id, nextHidden);
+      if (projectRef.current) {
+        renderAtTime(currentTimeRef.current, isPlayingRef.current);
+      }
     },
     [renderAtTime],
   );

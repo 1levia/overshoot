@@ -6,7 +6,7 @@ import {
   type MouseEvent as ReactMouseEvent,
   type PointerEvent,
 } from 'react';
-import type { AmKeyable, AmLayer, AmProject } from '@web-motion/am-core';
+import { frameNumberFromTime, type AmKeyable, type AmLayer, type AmProject } from '@web-motion/am-core';
 import type { NewLayerPreset, ProjectEditorActions } from '../editorTypes.js';
 import '../editor-stage-timeline.css';
 
@@ -266,8 +266,10 @@ export function TimelineBar({
 
   const totalTime = project?.scene.totalTime && project.scene.totalTime > 0 ? project.scene.totalTime : 0;
   const fps = project?.scene.fps && project.scene.fps > 0 ? project.scene.fps : 60;
-  const totalFrames = totalTime > 0 ? Math.max(0, Math.floor((totalTime / 1000) * fps)) : 0;
-  const currentFrame = totalTime > 0 ? Math.min(totalFrames, Math.max(0, Math.floor((currentTimeMs / 1000) * fps))) : 0;
+  const fphs = project?.scene.fphs && project.scene.fphs > 0 ? project.scene.fphs : Math.round(fps * 100);
+  const totalFrames = totalTime > 0 ? Math.max(0, frameNumberFromTime(totalTime, fphs)) : 0;
+  const currentFrame =
+    totalTime > 0 ? Math.min(totalFrames, Math.max(0, frameNumberFromTime(currentTimeMs, fphs))) : 0;
 
   const reversedLayers = useMemo(() => {
     if (!project) return [];

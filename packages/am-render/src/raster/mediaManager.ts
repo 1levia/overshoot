@@ -14,6 +14,11 @@ export interface AudioBufferSourceRecord {
   arrayBuffer?: ArrayBuffer;
 }
 
+export interface MediaManagerOptions {
+  /** Fired whenever an async video seek or frame decode completes and needs a redraw. */
+  onMediaFrameReady?: () => void;
+}
+
 interface InternalMediaRecord {
   entry: MediaAssetEntry;
   element: HTMLImageElement | HTMLVideoElement | HTMLCanvasElement | null;
@@ -23,6 +28,7 @@ interface InternalMediaRecord {
   texture: WebGLTexture | null;
   textureDirty: boolean;
   lastVideoTime: number;
+  cleanupVideoListeners?: () => void;
 }
 
 const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|bmp|avif|svg)$/i;
@@ -88,18 +94,18 @@ export function createSyntheticMediaCanvas(
   const hueA = hash % 360;
   const hueB = (hueA + 48) % 360;
 
-  // Deep gradient backdrop
+  // Vivid gradient backdrop (kept bright enough to remain readable under dark CC / Luma Key)
   const bg = ctx.createLinearGradient(0, 0, safeW, safeH);
-  bg.addColorStop(0, `hsl(${hueA}, 34%, 15%)`);
-  bg.addColorStop(0.55, `hsl(${hueA}, 26%, 11%)`);
-  bg.addColorStop(1, `hsl(${hueB}, 36%, 18%)`);
+  bg.addColorStop(0, `hsl(${hueA}, 46%, 28%)`);
+  bg.addColorStop(0.55, `hsl(${hueA}, 38%, 22%)`);
+  bg.addColorStop(1, `hsl(${hueB}, 48%, 32%)`);
   ctx.fillStyle = bg;
   ctx.fillRect(0, 0, safeW, safeH);
 
   // Crisp engineering grid
   const minDim = Math.min(safeW, safeH);
   const gridStep = Math.max(24, Math.round(minDim / 10));
-  ctx.strokeStyle = `hsla(${hueA}, 60%, 72%, 0.11)`;
+  ctx.strokeStyle = `hsla(${hueA}, 72%, 82%, 0.22)`;
   ctx.lineWidth = 1;
   ctx.beginPath();
   for (let x = gridStep; x < safeW; x += gridStep) {
@@ -112,16 +118,16 @@ export function createSyntheticMediaCanvas(
   }
   ctx.stroke();
 
-  // Subtle corner diagonal accent glow
+  // Corner diagonal accent glow
   const glow = ctx.createRadialGradient(
     safeW * 0.25,
     safeH * 0.25,
     0,
     safeW * 0.25,
     safeH * 0.25,
-    minDim * 0.65,
+    minDim * 0.72,
   );
-  glow.addColorStop(0, `hsla(${hueB}, 75%, 60%, 0.22)`);
+  glow.addColorStop(0, `hsla(${hueB}, 85%, 68%, 0.36)`);
   glow.addColorStop(1, 'rgba(0, 0, 0, 0)');
   ctx.fillStyle = glow;
   ctx.fillRect(0, 0, safeW, safeH);
@@ -129,7 +135,7 @@ export function createSyntheticMediaCanvas(
   // Outer dashed frame
   const inset = Math.max(8, Math.round(minDim * 0.03));
   ctx.save();
-  ctx.strokeStyle = `hsla(${hueA}, 70%, 68%, 0.45)`;
+  ctx.strokeStyle = `hsla(${hueA}, 80%, 76%, 0.65)`;
   ctx.lineWidth = Math.max(2, Math.round(minDim * 0.005));
   ctx.setLineDash([Math.max(8, minDim * 0.02), Math.max(6, minDim * 0.015)]);
   ctx.strokeRect(inset, inset, safeW - inset * 2, safeH - inset * 2);
@@ -195,6 +201,7 @@ function uploadSourceToTexture(
   if (!tex) {
     throw new Error('Failed to create WebGLTexture in MediaManager.');
   }
+  gl.activeTexture(gl.TEXTURE0);
   gl.bindTexture(gl.TEXTURE_2D, tex);
   gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 1);
   gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
@@ -210,6 +217,27 @@ function uploadSourceToTexture(
 export class MediaManager {
   private records = new Map<string, InternalMediaRecord>();
   private gl: WebGL2RenderingContext | null = null;
+  private onMediaFrameReady?: () => void;
+
+  constructor(options?: MediaManagerOptions) {
+    this.onMediaFrameReady = options?.onMediaFrameReady;
+  }
+
+  private attachVideoFrameListeners(
+    rec: InternalMediaRecord,
+    video: HTMLVideoElement,
+  ): void {
+    const onFrameDecoded = (): void => {
+      rec.textureDirty = true;
+      this.onMediaFrameReady?.();
+    };
+    video.addEventListener('seeked', onFrameDecoded);
+    video.addEventListener('loadeddata', onFrameDecoded);
+    rec.cleanupVideoListeners = () => {
+      video.removeEventListener('seeked', onFrameDecoded);
+      video.removeEventListener('loadeddata', onFrameDecoded);
+    };
+  }
 
   /**
    * Registers all `<media>` items declared in an Alight Motion project.
@@ -278,6 +306,10 @@ export class MediaManager {
   }
 
   private revokePreviousUrl(rec: InternalMediaRecord): void {
+    if (rec.cleanupVideoListeners) {
+      rec.cleanupVideoListeners();
+      rec.cleanupVideoListeners = undefined;
+    }
     if (rec.entry.objectUrl) {
       try {
         URL.revokeObjectURL(rec.entry.objectUrl);
@@ -339,25 +371,43 @@ export class MediaManager {
       video.src = objectUrl;
 
       await new Promise<void>((resolve, reject) => {
+        let metaFallbackTimer: ReturnType<typeof setTimeout> | null = null;
         const onReady = (): void => {
           cleanup();
           resolve();
+        };
+        const onMeta = (): void => {
+          // Prefer waiting for first decoded frame (`loadeddata`), with fallback if slow
+          if (video.readyState >= 2) {
+            onReady();
+            return;
+          }
+          if (!metaFallbackTimer) {
+            metaFallbackTimer = setTimeout(onReady, 1200);
+          }
         };
         const onError = (): void => {
           cleanup();
           reject(new Error(`Failed to load video media for URI: ${uri}`));
         };
         const cleanup = (): void => {
+          if (metaFallbackTimer) {
+            clearTimeout(metaFallbackTimer);
+            metaFallbackTimer = null;
+          }
           video.removeEventListener('loadeddata', onReady);
-          video.removeEventListener('loadedmetadata', onReady);
+          video.removeEventListener('canplay', onReady);
+          video.removeEventListener('loadedmetadata', onMeta);
           video.removeEventListener('error', onError);
         };
         video.addEventListener('loadeddata', onReady, { once: true });
-        video.addEventListener('loadedmetadata', onReady, { once: true });
+        video.addEventListener('canplay', onReady, { once: true });
+        video.addEventListener('loadedmetadata', onMeta, { once: true });
         video.addEventListener('error', onError, { once: true });
         video.load();
       });
 
+      this.attachVideoFrameListeners(rec, video);
       rec.element = video;
       rec.entry.width = video.videoWidth || rec.entry.width || 512;
       rec.entry.height = video.videoHeight || rec.entry.height || 512;
@@ -411,6 +461,7 @@ export class MediaManager {
     if (fileName) rec.entry.fileName = fileName;
 
     if (typeof HTMLVideoElement !== 'undefined' && el instanceof HTMLVideoElement) {
+      this.attachVideoFrameListeners(rec, el);
       rec.entry.kind = 'video';
       rec.entry.width = el.videoWidth || el.width || rec.entry.width || 512;
       rec.entry.height = el.videoHeight || el.height || rec.entry.height || 512;
@@ -475,7 +526,7 @@ export class MediaManager {
         const rawSec = Math.max(0, videoTimeMs / 1000);
         const dur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : Infinity;
         const targetSec = Math.min(rawSec, Math.max(0, dur - 0.001));
-        if (!el.seeking && Math.abs(el.currentTime - targetSec) > 0.04) {
+        if (!el.seeking && Math.abs(el.currentTime - targetSec) > 0.015) {
           try {
             el.currentTime = targetSec;
           } catch {
