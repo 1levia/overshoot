@@ -17,6 +17,7 @@ import {
   parseAmColor,
   parseProject,
   pasteEffectToLayer,
+  relinkAudioDuration,
   removeEffectFromLayer,
   reorderEffectOnLayer,
   reorderLayer,
@@ -834,112 +835,6 @@ export function App() {
     [renderAtTime],
   );
 
-  const handleLinkFile = useCallback(
-    async (uri: string, file: File) => {
-      const renderer = rendererRef.current;
-      if (!renderer) return;
-      const entry = await renderer.linkMediaFile(uri, file, file.name);
-      // Persist user-linked media blob to IndexedDB for auto-relink on reload
-      if (projectRef.current) {
-        const projId = ensureActiveLibraryId();
-        void saveProjectMediaBlob(projId, uri, file.name, file).catch(() => {});
-        setHasEdits(true);
-      }
-      // Ensure UI updates cleanly both with real renderer and stub
-      const normalizedEntry: MediaAssetEntry = {
-        ...entry,
-        status: entry.status === 'missing' ? 'linked' : entry.status,
-        fileName: entry.fileName || file.name,
-        kind: entry.kind !== 'unknown' ? entry.kind : inferMediaKind(file.type || file.name),
-      };
-      mediaFallbackMapRef.current.set(uri, normalizedEntry);
-      syncMediaAssetsFromRenderer(projectRef.current);
-      if (activeProjectRef.current) {
-        renderAtTime(currentTimeRef.current, isPlayingRef.current);
-      }
-    },
-    [ensureActiveLibraryId, renderAtTime, syncMediaAssetsFromRenderer],
-  );
-
-  const handleAutoMatchFiles = useCallback(
-    async (files: File[]): Promise<{ matched: number; unmatched: string[] }> => {
-      const proj = projectRef.current;
-      const renderer = rendererRef.current;
-      if (!proj || !renderer || files.length === 0) {
-        return { matched: 0, unmatched: files.map((f) => f.name) };
-      }
-
-      // Build case-insensitive lookup table: normalized key -> matching URIs
-      const keyToUris = new Map<string, string[]>();
-      const registerKey = (rawKey: string | undefined, uri: string) => {
-        if (!rawKey) return;
-        const key = rawKey.trim().toLowerCase();
-        if (!key) return;
-        const list = keyToUris.get(key) ?? [];
-        if (!list.includes(uri)) {
-          list.push(uri);
-          keyToUris.set(key, list);
-        }
-      };
-
-      for (const item of proj.media) {
-        registerKey(item.filename, item.uri);
-        registerKey(item.title, item.uri);
-        registerKey(getUriBasename(item.uri), item.uri);
-      }
-
-      let matched = 0;
-      const unmatched: string[] = [];
-      const projId = ensureActiveLibraryId();
-
-      for (const file of files) {
-        const lowerName = file.name.trim().toLowerCase();
-        const targetUris = keyToUris.get(lowerName);
-        if (!targetUris || targetUris.length === 0) {
-          unmatched.push(file.name);
-          continue;
-        }
-        for (const uri of targetUris) {
-          const entry = await renderer.linkMediaFile(uri, file, file.name);
-          void saveProjectMediaBlob(projId, uri, file.name, file).catch(() => {});
-          mediaFallbackMapRef.current.set(uri, {
-            ...entry,
-            status: entry.status === 'missing' ? 'linked' : entry.status,
-            fileName: entry.fileName || file.name,
-            kind: entry.kind !== 'unknown' ? entry.kind : inferMediaKind(file.type || file.name),
-          });
-        }
-        matched += 1;
-      }
-
-      if (matched > 0) setHasEdits(true);
-      syncMediaAssetsFromRenderer(proj);
-      renderAtTime(currentTimeRef.current, isPlayingRef.current);
-      return { matched, unmatched };
-    },
-    [ensureActiveLibraryId, renderAtTime, syncMediaAssetsFromRenderer],
-  );
-
-  const handleDropMediaFilesOnStage = useCallback(
-    (files: File[]) => {
-      if (!projectRef.current) {
-        showToast('Open an Alight Motion XML project first before dropping media files.');
-        return;
-      }
-      void handleAutoMatchFiles(files).then(({ matched, unmatched }) => {
-        if (matched > 0 && unmatched.length === 0) {
-          showToast(`Auto-linked ${matched} media file(s).`);
-        } else if (matched > 0) {
-          showToast(`Auto-linked ${matched} file(s); ${unmatched.length} unmatched — open Media Relink to bind manually.`);
-        } else {
-          showToast(`No filename match for ${files.length} file(s). Opening Media Relinker…`);
-          setShowMediaModal(true);
-        }
-      });
-    },
-    [handleAutoMatchFiles, showToast],
-  );
-
   const handleGenerateSyntheticOne = useCallback(
     (uri: string, label?: string) => {
       const renderer = rendererRef.current;
@@ -1051,6 +946,110 @@ export function App() {
       commitProjectEdit(nextRoot, txKey);
     },
     [commitProjectEdit],
+  );
+
+  const updateLinkedAudio = useCallback((entry: MediaAssetEntry, fileName: string) => {
+    const root = projectRef.current;
+    if (!root || entry.kind !== 'audio' || !entry.durationMs) return;
+    const next = relinkAudioDuration(root, entry.uri, entry.durationMs, fileName);
+    if (next !== root) commitProjectEdit(next);
+  }, [commitProjectEdit]);
+
+  const handleLinkFile = useCallback(
+    async (uri: string, file: File) => {
+      const renderer = rendererRef.current;
+      if (!renderer) return;
+      const projId = ensureActiveLibraryId();
+      const entry = await renderer.linkMediaFile(uri, file, file.name);
+      if (activeLibraryIdRef.current !== projId) return;
+      updateLinkedAudio(entry, file.name);
+      // Persist user-linked media blob to IndexedDB for auto-relink on reload
+      if (projectRef.current) {
+        void saveProjectMediaBlob(projId, uri, file.name, file).catch(() => {});
+        setHasEdits(true);
+      }
+      // Ensure UI updates cleanly both with real renderer and stub
+      const normalizedEntry: MediaAssetEntry = {
+        ...entry,
+        status: entry.status === 'missing' ? 'linked' : entry.status,
+        fileName: entry.fileName || file.name,
+        kind: entry.kind !== 'unknown' ? entry.kind : inferMediaKind(file.type || file.name),
+      };
+      mediaFallbackMapRef.current.set(uri, normalizedEntry);
+      syncMediaAssetsFromRenderer(projectRef.current);
+      if (activeProjectRef.current) {
+        renderAtTime(currentTimeRef.current, isPlayingRef.current);
+      }
+    },
+    [ensureActiveLibraryId, renderAtTime, syncMediaAssetsFromRenderer, updateLinkedAudio],
+  );
+
+  const handleAutoMatchFiles = useCallback(
+    async (files: File[]): Promise<{ matched: number; unmatched: string[] }> => {
+      const proj = projectRef.current;
+      const renderer = rendererRef.current;
+      if (!proj || !renderer || files.length === 0) {
+        return { matched: 0, unmatched: files.map((f) => f.name) };
+      }
+
+      // Build case-insensitive lookup table: normalized key -> matching URIs
+      const keyToUris = new Map<string, string[]>();
+      const registerKey = (rawKey: string | undefined, uri: string) => {
+        if (!rawKey) return;
+        const key = rawKey.trim().toLowerCase();
+        if (!key) return;
+        const list = keyToUris.get(key) ?? [];
+        if (!list.includes(uri)) {
+          list.push(uri);
+          keyToUris.set(key, list);
+        }
+      };
+
+      for (const item of proj.media) {
+        registerKey(item.filename, item.uri);
+        registerKey(item.title, item.uri);
+        registerKey(getUriBasename(item.uri), item.uri);
+      }
+
+      let matched = 0;
+      const unmatched: string[] = [];
+
+      for (const file of files) {
+        const lowerName = file.name.trim().toLowerCase();
+        const targetUris = keyToUris.get(lowerName);
+        if (!targetUris || targetUris.length === 0) {
+          unmatched.push(file.name);
+          continue;
+        }
+        for (const uri of targetUris) {
+          await handleLinkFile(uri, file);
+        }
+        matched += 1;
+      }
+
+      return { matched, unmatched };
+    },
+    [handleLinkFile],
+  );
+
+  const handleDropMediaFilesOnStage = useCallback(
+    (files: File[]) => {
+      if (!projectRef.current) {
+        showToast('Open an Alight Motion XML project first before dropping media files.');
+        return;
+      }
+      void handleAutoMatchFiles(files).then(({ matched, unmatched }) => {
+        if (matched > 0 && unmatched.length === 0) {
+          showToast(`Auto-linked ${matched} media file(s).`);
+        } else if (matched > 0) {
+          showToast(`Auto-linked ${matched} file(s); ${unmatched.length} unmatched — open Media Relink to bind manually.`);
+        } else {
+          showToast(`No filename match for ${files.length} file(s). Opening Media Relinker…`);
+          setShowMediaModal(true);
+        }
+      }).catch(err => setErrorMessage(err instanceof Error ? err.message : 'Could not link media files.'));
+    },
+    [handleAutoMatchFiles, showToast],
   );
 
   const navigateScenePath = useCallback(
@@ -1178,6 +1177,7 @@ export function App() {
         try {
           const uri = `local://${generateLibraryId('media')}/${encodeURIComponent(file.name)}`;
           const entry = await renderer.linkMediaFile(uri, file, file.name);
+          if (activeLibraryIdRef.current !== projId) return;
           void saveProjectMediaBlob(projId, uri, file.name, file).catch(() => {});
 
           const kind =
@@ -1244,6 +1244,8 @@ export function App() {
         let relinked = 0;
         for (const item of blobs) {
           const entry = await renderer.linkMediaFile(item.uri, item.blob, item.fileName);
+          if (activeLibraryIdRef.current !== record.id) return;
+          updateLinkedAudio(entry, item.fileName);
           mediaFallbackMapRef.current.set(item.uri, {
             ...entry,
             status: 'linked',
@@ -1260,7 +1262,7 @@ export function App() {
         // Ignore media restore errors; user can still relink manually
       }
     },
-    [loadXmlText, renderAtTime, showToast, syncMediaAssetsFromRenderer],
+    [loadXmlText, renderAtTime, showToast, syncMediaAssetsFromRenderer, updateLinkedAudio],
   );
 
   const handleDuplicateSavedProject = useCallback(

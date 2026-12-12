@@ -344,11 +344,17 @@ export class WebGL2SceneRenderer implements AmSceneRenderer {
     this.textRasterizer = new TextRasterizer(gl, {
       onFontLoaded: triggerAsyncRerender,
     });
-    this.mediaManager = new MediaManager({
-      onMediaFrameReady: triggerAsyncRerender,
-    });
     this.audioEngine = new AmAudioEngine();
     this.audioEngine.setOnAudioDecoded(options?.onAudioDecoded);
+    this.mediaManager = new MediaManager({
+      onMediaFrameReady: triggerAsyncRerender,
+      decodeAudio: async (uri, data) => {
+        await this.audioEngine.loadAudioFile(uri, data);
+        const buffer = this.audioEngine.getAudioBuffer(uri);
+        if (!buffer?.duration) throw new Error('This browser could not decode the audio file.');
+        return Math.max(1, Math.round(buffer.duration * 1000));
+      },
+    });
 
     this.handleContextLost = (event: Event): void => {
       event.preventDefault();
@@ -443,7 +449,7 @@ export class WebGL2SceneRenderer implements AmSceneRenderer {
     fileName?: string,
   ): Promise<MediaAssetEntry> {
     const entry = await this.mediaManager.linkFile(uri, file, fileName);
-    if (entry.kind === 'audio' || entry.kind === 'video') {
+    if (entry.kind === 'video') {
       try {
         const buf = await file.arrayBuffer();
         await this.audioEngine.loadAudioFile(uri, buf);

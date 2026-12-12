@@ -130,6 +130,8 @@ export function MediaRelinkModal({
           `Matched ${result.matched} of ${files.length} file(s). Unmatched: ${result.unmatched.slice(0, 4).join(', ')}${result.unmatched.length > 4 ? ` (+${result.unmatched.length - 4} more)` : ''}.`,
         );
       }
+    } catch (error) {
+      setMatchSummary(error instanceof Error ? error.message : 'Could not link the selected files.');
     } finally {
       setBusyBatch(false);
     }
@@ -152,6 +154,8 @@ export function MediaRelinkModal({
     try {
       await onLinkFile(uri, file);
       setMatchSummary(`Linked "${file.name}" to ${getUriBasename(uri)}.`);
+    } catch (error) {
+      setMatchSummary(error instanceof Error ? error.message : 'Could not link the selected file.');
     } finally {
       setLinkingUri(null);
     }

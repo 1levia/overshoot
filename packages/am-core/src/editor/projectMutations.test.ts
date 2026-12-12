@@ -42,6 +42,7 @@ import {
   generateUniqueLayerId,
   getSceneAtPath,
   pasteEffectToLayer,
+  relinkAudioDuration,
   removeEffectFromLayer,
   reorderEffectOnLayer,
   reorderLayer,
@@ -1211,6 +1212,26 @@ describe('pasteEffectToLayer', () => {
 });
 
 describe('addMediaLayer', () => {
+  it('extends a whole song on replacement and keeps an edited timeline trim', () => {
+    const uri = 'local://sound/track.wav';
+    const added = addMediaLayer(createBlankProject({ totalTime: 5000 }), {
+      kind: 'audio', uri, fileName: 'track.wav', durationMs: 12000, startTimeMs: 1500,
+    });
+    expect(added.project.scene.totalTime).toBe(13500);
+    const longer = relinkAudioDuration(added.project, uri, 19000, 'longer.wav');
+    expect(getLayer(longer, added.layerId)).toMatchObject({ startTime: 1500, endTime: 20500, outTime: 19000 });
+    expect(longer.scene.totalTime).toBe(20500);
+    const trimmed = updateLayerTiming(longer, added.layerId, 1500, 4500);
+    const linked = relinkAudioDuration(trimmed, uri, 22000, 'trim.wav');
+    expect(getLayer(linked, added.layerId).endTime).toBe(4500);
+    expect(getLayer(relinkAudioDuration(linked, uri, 1100, 'short.wav'), added.layerId).endTime).toBe(2600);
+    const xmlProject = parseProject('<scene fps="60" totalTime="12000"><media uri="song" duration="12000000"/><audio id="1" src="song" startTime="0" endTime="11850" inTime="166" outTime="12000"/></scene>');
+    const replaced = relinkAudioDuration(xmlProject, 'song', 20500, 'new.wav');
+    expect(replaced.layers[0]).toMatchObject({ inTime: 166, outTime: 20500, endTime: 20334 });
+    const legacy = addMediaLayer(createBlankProject(), { kind: 'audio', uri, fileName: 'track.wav' });
+    expect(getLayer(relinkAudioDuration(legacy.project, uri, 12000, 'track.wav'), legacy.layerId).endTime).toBe(12000);
+  });
+
   it('adds image, video, and audio layers with proper media registry, fitting, timing, and XML round-trip', () => {
     const base = createBlankProject({
       title: 'Media Scene',
@@ -1317,8 +1338,8 @@ describe('addMediaLayer', () => {
     expect(audLayer.mediaFillMode).toBe('fill');
     expect(audLayer.transform.location.value).toEqual({ x: 0, y: 0, z: 0 });
     expect(audLayer.startTime).toBe(4000);
-    expect(audLayer.endTime).toBe(7000); // min(max(5000, 7000), 8000) = 7000
-    expect(audRes.project.scene.totalTime).toBe(7000);
+    expect(audLayer.endTime).toBe(8000);
+    expect(audRes.project.scene.totalTime).toBe(8000);
     expect(audRes.project.media).toHaveLength(3);
 
     // Appended in top-of-stack order
@@ -1346,7 +1367,7 @@ describe('addMediaLayer', () => {
     // XML round-trip verification
     const xml = serializeProject(audRes.project);
     const reparsed = parseProject(xml);
-    expect(reparsed.scene.totalTime).toBe(7000);
+    expect(reparsed.scene.totalTime).toBe(8000);
     expect(reparsed.media).toHaveLength(3);
     expect(reparsed.media.map((m) => m.uri)).toEqual([
       'file:///media/portrait.png',

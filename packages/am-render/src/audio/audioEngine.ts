@@ -162,6 +162,9 @@ export class AmAudioEngine {
    */
   async loadAudioFile(uri: string, data: ArrayBuffer): Promise<void> {
     if (!uri) return;
+    for (const [layerId, instance] of this.active) {
+      if (instance.uri === uri) this.stopInstance(layerId);
+    }
     // Clone so decodeAudioData detachment never invalidates our stored copy
     const copy = data.slice(0);
     const nextVersion = (this.uriVersions.get(uri) ?? 0) + 1;

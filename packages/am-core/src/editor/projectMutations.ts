@@ -1684,6 +1684,52 @@ export interface AddMediaLayerOptions {
   mimeType?: string;
 }
 
+/** Update the source length on relink while retaining intentional timeline trims. */
+export function relinkAudioDuration(project: AmProject, uri: string, durationMs: number, fileName: string): AmProject {
+  if (!Number.isFinite(durationMs) || durationMs <= 0) return project;
+  const duration = Math.round(durationMs);
+  const previous = project.media.find(item => item.uri === uri);
+  let changed = false;
+  let totalTime = project.scene.totalTime;
+  const layers = project.layers.map(layer => {
+    if (layer.nestedScene) {
+      const nestedScene = relinkAudioDuration(layer.nestedScene, uri, duration, fileName);
+      if (nestedScene !== layer.nestedScene) {
+        changed = true;
+        return { ...layer, nestedScene };
+      }
+    }
+    if (layer.tag !== 'audio' || layer.src !== uri || layer.loop || layer.speedMap) return layer;
+    const speed = Math.max(0.01, layer.speed ?? 1);
+    const sourceStart = Math.max(0, Math.min(layer.inTime ?? 0, duration - 1));
+    const timelineSpan = layer.endTime - layer.startTime;
+    const previousOut = layer.outTime ?? previous?.duration ?? (sourceStart + timelineSpan * speed);
+    // Older editor imports stored a three-second placeholder without media duration.
+    const legacyPlaceholder = uri.startsWith('local://') && previous?.duration === undefined
+      && previousOut === DEFAULT_NEW_LAYER_DURATION_MS && sourceStart === 0;
+    // Imported Alight Motion XML can store media duration in microseconds.
+    const atPreviousEnd = previous?.duration !== undefined && (previousOut === previous.duration
+      || Math.abs(previousOut - previous.duration / 1000) <= 1);
+    const followsSourceEnd = legacyPlaceholder || layer.outTime === undefined || atPreviousEnd;
+    const outTime = followsSourceEnd ? duration : Math.min(duration, previousOut);
+    const availableSpan = Math.max(MIN_LAYER_DURATION_MS, Math.round((outTime - sourceStart) / speed));
+    const timingTolerance = Math.max(1, 1000 / (project.scene.fps || 60));
+    const followsTimeline = Math.abs(timelineSpan - (previousOut - (layer.inTime ?? 0)) / speed) <= timingTolerance;
+    const endTime = layer.startTime + (followsTimeline ? availableSpan : Math.min(timelineSpan, availableSpan));
+    if (layer.endTime === endTime && layer.outTime === outTime && sourceStart === (layer.inTime ?? 0)) return layer;
+    changed = true;
+    totalTime = Math.max(totalTime, endTime);
+    const next = { ...layer, endTime, inTime: sourceStart, outTime };
+    return remapLayerKeyframes(next, layer.startTime, layer.endTime, layer.startTime, endTime);
+  });
+  const media = project.media.map(item => {
+    if (item.uri !== uri || (item.duration === duration && item.filename === fileName)) return item;
+    changed = true;
+    return { ...item, duration, filename: fileName };
+  });
+  return changed ? { ...project, layers, media, scene: { ...project.scene, totalTime } } : project;
+}
+
 export interface SceneBreadcrumb {
   layerId: string | null;
   label: string;
@@ -1815,7 +1861,7 @@ export function addMediaLayer(
 
   let computedEnd: number;
   if (hasDuration) {
-    if (sceneTotalTime > 0) {
+    if (sceneTotalTime > 0 && options.kind !== 'audio') {
       const cap = Math.max(sceneTotalTime, startTime + DEFAULT_NEW_LAYER_DURATION_MS);
       computedEnd = Math.min(cap, startTime + roundedDuration);
     } else {

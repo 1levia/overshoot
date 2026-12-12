@@ -15,6 +15,7 @@ export interface AudioBufferSourceRecord {
 }
 
 export interface MediaManagerOptions {
+  decodeAudio?: (uri: string, data: ArrayBuffer) => Promise<number | undefined>;
   /** Fired whenever an async video seek or frame decode completes and needs a redraw. */
   onMediaFrameReady?: () => void;
 }
@@ -219,7 +220,7 @@ export class MediaManager {
   private gl: WebGL2RenderingContext | null = null;
   private onMediaFrameReady?: () => void;
 
-  constructor(options?: MediaManagerOptions) {
+  constructor(private readonly options?: MediaManagerOptions) {
     this.onMediaFrameReady = options?.onMediaFrameReady;
   }
 
@@ -357,7 +358,12 @@ export class MediaManager {
     rec.lastVideoTime = -1;
 
     if (kind === 'audio') {
-      rec.arrayBuffer = await file.arrayBuffer();
+      const data = await file.arrayBuffer();
+      if (rec.entry.objectUrl !== objectUrl) throw new Error('Audio link superseded');
+      const durationMs = await this.options?.decodeAudio?.(uri, data);
+      if (rec.entry.objectUrl !== objectUrl) throw new Error('Audio link superseded');
+      rec.arrayBuffer = data;
+      rec.entry.durationMs = durationMs;
       rec.entry.status = 'linked';
       return { ...rec.entry };
     }
